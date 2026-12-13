@@ -330,6 +330,7 @@ function App() {
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [isOnline, setIsOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine);
   const [syncClock, setSyncClock] = useState(() => Date.now());
+  const [today, setToday] = useState(localDateKey);
   const [activeTab, setActiveTab] = useState<Tab>("dashboard");
   const [selectedMonth, setSelectedMonth] = useState(currentMonthKey());
   const [selectedMemberId, setSelectedMemberId] = useState<string>("all");
@@ -365,8 +366,25 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const intervalId = window.setInterval(() => setSyncClock(Date.now()), 30_000);
-    return () => window.clearInterval(intervalId);
+    let midnightTimer: number;
+    const updateClock = () => {
+      const now = new Date();
+      setSyncClock(now.getTime());
+      setToday(localDateKey(now));
+      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      window.clearTimeout(midnightTimer);
+      midnightTimer = window.setTimeout(updateClock, midnight.getTime() - now.getTime());
+    };
+    updateClock();
+    const intervalId = window.setInterval(updateClock, 30_000);
+    window.addEventListener("focus", updateClock);
+    document.addEventListener("visibilitychange", updateClock);
+    return () => {
+      window.clearInterval(intervalId);
+      window.clearTimeout(midnightTimer);
+      window.removeEventListener("focus", updateClock);
+      document.removeEventListener("visibilitychange", updateClock);
+    };
   }, []);
 
   sessionUser.current = session?.user ?? null;
@@ -433,32 +451,32 @@ function App() {
     [monthTransactions, memberFilter]
   );
   const recentTransactions = useMemo(
-    () => displayedTransactions.filter((transaction) => !isUpcomingTransaction(transaction)),
-    [displayedTransactions]
+    () => displayedTransactions.filter((transaction) => !isUpcomingTransaction(transaction, today)),
+    [displayedTransactions, today]
   );
   const upcomingTransactions = useMemo(
     () => displayedTransactions
-      .filter((transaction) => isUpcomingTransaction(transaction))
+      .filter((transaction) => isUpcomingTransaction(transaction, today))
       .sort((left, right) => localDateKey(new Date(left.date)).localeCompare(localDateKey(new Date(right.date)))),
-    [displayedTransactions]
+    [displayedTransactions, today]
   );
-  const hasUpcomingProjection = useMemo(
-    () => upcomingTransactions.length > 0,
-    [upcomingTransactions]
-  );
+  const hasUpcomingProjection = upcomingTransactions.length > 0;
+  // Budget keeps its full-month forecast. Dashboard figures and drill-downs share one scope.
+  const futureMonth = selectedMonth > today.slice(0, 7);
+  const summaryTransactions = activeTab === "dashboard" && !futureMonth ? recentTransactions : displayedTransactions;
   const categoryTransactions = useMemo(
     () => selectedCategory
-      ? displayedTransactions.filter((transaction) => transaction.type === "expense" && transaction.category === selectedCategory)
+      ? summaryTransactions.filter((transaction) => transaction.type === "expense" && transaction.category === selectedCategory)
       : [],
-    [displayedTransactions, selectedCategory]
+    [summaryTransactions, selectedCategory]
   );
   const totals = useMemo(
-    () => dashboardTotals(monthTransactions, monthlyBudget(settings, selectedMonth), memberFilter),
-    [monthTransactions, settings, selectedMonth, memberFilter]
+    () => dashboardTotals(summaryTransactions, monthlyBudget(settings, selectedMonth), memberFilter),
+    [summaryTransactions, settings, selectedMonth, memberFilter]
   );
   const categoryTotals = useMemo(
-    () => categoryBreakdown(monthTransactions, memberFilter),
-    [monthTransactions, memberFilter]
+    () => categoryBreakdown(summaryTransactions, memberFilter),
+    [summaryTransactions, memberFilter]
   );
   const settlements = useMemo(
     () => settlementSuggestions(budgetTransactions, budgetSettlements, budgetMembers),
@@ -1694,11 +1712,12 @@ function App() {
             budgetTransactions={budgetTransactions}
             budgetSettlements={budgetSettlements}
             transactions={recentTransactions}
-            upcomingTransactions={upcomingTransactions}
-            hasUpcomingProjection={hasUpcomingProjection}
+            memberId={memberFilter}
+            today={today}
+            hasUpcomingProjection={futureMonth && hasUpcomingProjection}
             selectedMonth={selectedMonth}
             members={budgetMembers}
-            onViewAll={() => setActiveTab("transactions")}
+            onViewAll={() => { setTransactionSearch(""); setActiveTab("transactions"); }}
             onOpenBudget={() => setActiveTab("budget")}
             onOpenCategory={setSelectedCategory}
             onOpenSettlementHistory={() => setIsSettlementHistoryOpen(true)}
@@ -1712,7 +1731,9 @@ function App() {
         {activeTab === "transactions" && (
           <TransactionsView
             settings={settings}
-            transactions={displayedTransactions}
+            transactions={recentTransactions}
+            upcoming={upcomingTransactions}
+            today={today}
             members={budgetMembers}
             memberId={memberFilter}
             selectedMonth={selectedMonth}
@@ -2074,7 +2095,8 @@ function DashboardView({
   budgetTransactions,
   budgetSettlements,
   transactions,
-  upcomingTransactions,
+  memberId,
+  today,
   hasUpcomingProjection,
   selectedMonth,
   members,
@@ -2094,7 +2116,8 @@ function DashboardView({
   budgetTransactions: BudgetTransaction[];
   budgetSettlements: Settlement[];
   transactions: BudgetTransaction[];
-  upcomingTransactions: BudgetTransaction[];
+  memberId?: string;
+  today: string;
   hasUpcomingProjection: boolean;
   selectedMonth: string;
   members: BudgetMember[];
@@ -2113,6 +2136,8 @@ function DashboardView({
   const savingsRate = totals.totalIncome > 0
     ? Math.max(0, ((totals.totalIncome - totals.totalExpenses) / totals.totalIncome) * 100)
     : 0;
+  const days = groupActivity(transactions);
+  const todayItems = days.get(today) ?? [];
   const incomeCount = transactions.filter((transaction) => transaction.type === "income").length;
   const topCategory = categoryTotals[0];
   const topCategoryPercent = topCategory && totals.totalExpenses > 0 ? Math.round((topCategory.amount / totals.totalExpenses) * 100) : 0;
@@ -2152,7 +2177,9 @@ function DashboardView({
           amount={totals.totalExpenses}
           currencyCode={settings.currencyCode}
           tone="expense"
-          footnote={`across ${categoryTotals.length} ${categoryTotals.length === 1 ? "category" : "categories"}`}
+          footnote={selectedMonth === today.slice(0, 7)
+            ? `${formatMoney(dashboardTotals(todayItems, 0, memberId).totalExpenses, settings.currencyCode)} spent today`
+            : `across ${categoryTotals.length} ${categoryTotals.length === 1 ? "category" : "categories"}`}
         />
         <SummaryTile
           label={hasUpcomingProjection ? "Projected savings rate" : "Savings rate"}
@@ -2163,6 +2190,39 @@ function DashboardView({
           footnote={hasUpcomingProjection ? "forecast · target 30%" : savingsRate >= 30 ? "healthy · target 30%" : "target 30%"}
         />
       </div>
+
+      <section className="panel recent-panel">
+        <div className="panel-heading">
+          <h2>{selectedMonth > today.slice(0, 7) ? "Scheduled activity" : "Recent activity"}</h2>
+          <button className="text-action" type="button" onClick={onViewAll}>
+            View all
+          </button>
+        </div>
+        {days.size === 0 && (
+          <div className="empty-state">
+            {selectedMonth > today.slice(0, 7)
+              ? "Open Transactions to review this month’s schedule."
+              : "No recorded activity this month."}
+          </div>
+        )}
+        {Array.from(days).slice(0, 3).map(([day, items]) => (
+          <section className="activity-day" key={day}>
+            <DayHeader day={day} today={today} items={items} currency={settings.currencyCode} memberId={memberId} />
+            <TransactionList
+              transactions={items.slice(0, 3)}
+              settings={settings}
+              members={members}
+              onOpenTransaction={onOpenTransaction}
+              hideDate
+            />
+            {items.length > 3 && (
+              <button className="text-action" type="button" onClick={onViewAll}>
+                {items.length - 3} more · View all transactions
+              </button>
+            )}
+          </section>
+        ))}
+      </section>
 
       <section className="panel category-panel">
         <div className="panel-heading">
@@ -2176,47 +2236,6 @@ function DashboardView({
           total={totals.totalExpenses}
           currencyCode={settings.currencyCode}
           onOpenCategory={onOpenCategory}
-        />
-      </section>
-
-      <section className="panel upcoming-panel">
-        <div className="panel-heading">
-          <h2>Upcoming</h2>
-          <span>{upcomingTransactions.length}</span>
-        </div>
-        {upcomingTransactions.length > 0 ? (
-          <TransactionList
-            transactions={upcomingTransactions.slice(0, 5)}
-            settings={settings}
-            members={members}
-            onOpenTransaction={onOpenTransaction}
-          />
-        ) : (
-          <div className="empty-state">
-            {selectedMonth > currentMonthKey()
-              ? `No scheduled transactions in ${formatMonthLabel(selectedMonth)} yet.`
-              : "No upcoming transactions in this view."}
-          </div>
-        )}
-      </section>
-
-      <section className="panel recent-panel">
-        <div className="panel-heading">
-          <h2>Recent activity</h2>
-          <button className="text-action" type="button" onClick={onViewAll}>
-            View all
-          </button>
-        </div>
-        <TransactionList
-          transactions={transactions.slice(0, 5)}
-          settings={settings}
-          members={members}
-          onOpenTransaction={onOpenTransaction}
-          emptyMessage={upcomingTransactions.length > 0
-            ? `${upcomingTransactions.length} upcoming ${upcomingTransactions.length === 1 ? "item" : "items"} are included in this projection.`
-            : undefined}
-          emptyActionLabel={upcomingTransactions.length > 0 ? "View all" : undefined}
-          onEmptyAction={upcomingTransactions.length > 0 ? onViewAll : undefined}
         />
       </section>
 
@@ -2466,9 +2485,47 @@ function TopSpendingChart({
   );
 }
 
+// Both lists are already sorted by local day (recent first or nearest upcoming first).
+function groupActivity(transactions: BudgetTransaction[]) {
+  const days = new Map<string, BudgetTransaction[]>();
+  for (const transaction of transactions) {
+    const key = localDateKey(new Date(transaction.date));
+    const items = days.get(key);
+    if (items) items.push(transaction);
+    else days.set(key, [transaction]);
+  }
+  return days;
+}
+
+function DayHeader({ day, today, items, currency, memberId, upcoming = false }: {
+  day: string;
+  today: string;
+  items: BudgetTransaction[];
+  currency: string;
+  memberId?: string;
+  upcoming?: boolean;
+}) {
+  const yesterday = new Date(`${today}T12:00:00`);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const label = day === today ? "Today" : day === localDateKey(yesterday) ? "Yesterday"
+    : new Date(`${day}T12:00:00`).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" });
+  const { totalIncome, totalExpenses, currentBalance } = dashboardTotals(items, 0, memberId);
+  return (
+    <h3 className="day-heading">
+      <time dateTime={day}>{label}</time>
+      <span>
+        {totalIncome > 0 && <small>Net {formatMoney(currentBalance, currency)}</small>}
+        {formatMoney(totalExpenses, currency)} {upcoming ? "planned" : "spent"}
+      </span>
+    </h3>
+  );
+}
+
 function TransactionsView({
   settings,
-  transactions,
+  transactions: recent,
+  upcoming,
+  today,
   members,
   memberId,
   selectedMonth,
@@ -2484,6 +2541,8 @@ function TransactionsView({
 }: {
   settings: BudgetSettings;
   transactions: BudgetTransaction[];
+  upcoming: BudgetTransaction[];
+  today: string;
   members: BudgetMember[];
   memberId?: string;
   selectedMonth: string;
@@ -2497,6 +2556,10 @@ function TransactionsView({
   mutationReadOnlyMessage: string;
   canDelete: (transaction: BudgetTransaction) => boolean;
 }) {
+  const [upcomingMonth, setUpcomingMonth] = useState<string | null>(null);
+  const futureMonth = selectedMonth > today.slice(0, 7);
+  const showUpcoming = futureMonth || (upcomingMonth === selectedMonth && upcoming.length > 0);
+  const transactions = showUpcoming ? upcoming : recent;
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [typeFilter, setTypeFilter] = useState<"all" | TransactionType>("all");
   const memberById = new Map(members.map((member) => [member.id, member]));
@@ -2528,7 +2591,7 @@ function TransactionsView({
   });
   const summaryTotals = dashboardTotals(filteredTransactions, monthlyBudget(settings, selectedMonth), memberId);
   const summaryScope = filteredTransactions.length === transactions.length ? "this month" : "this view";
-  const hasUpcomingProjection = filteredTransactions.some((transaction) => isUpcomingTransaction(transaction));
+  const days = groupActivity(filteredTransactions);
   const hasActiveFilters = search.trim().length > 0 || categoryFilter !== "all" || typeFilter !== "all";
 
   function clearFilters() {
@@ -2580,12 +2643,21 @@ function TransactionsView({
         totals={summaryTotals}
         currencyCode={settings.currencyCode}
         scopeLabel={summaryScope}
-        projected={hasUpcomingProjection}
+        projected={showUpcoming}
       />
-      <div className="panel table-panel">
+      <div className="activity-heading">
+        <h2>{showUpcoming ? "Upcoming" : "Recent activity"}</h2>
+        {!futureMonth && upcoming.length > 0 && (
+          <button className="text-action" type="button"
+            onClick={() => setUpcomingMonth(showUpcoming ? null : selectedMonth)}>
+            {showUpcoming ? "Recent activity" : `Upcoming (${upcoming.length})`}
+          </button>
+        )}
+      </div>
+      <div className="activity-list">
         {filteredTransactions.length === 0 ? (
           <div className="empty-state">
-            <p>{hasActiveFilters ? "No transactions match these filters." : "No transactions this month yet."}</p>
+            <p>{hasActiveFilters ? "No transactions match these filters." : showUpcoming ? "No scheduled transactions this month." : "No transactions this month yet."}</p>
             <button
               className="text-action"
               type="button"
@@ -2597,83 +2669,75 @@ function TransactionsView({
             </button>
           </div>
         ) : (
-          <>
-            <div className="transaction-head" aria-hidden="true">
-              <span>Transaction</span>
-              <span>Member</span>
-              <span>Amount</span>
-              <span>Date</span>
-              <span />
-            </div>
-            {filteredTransactions.map((transaction) => {
-              const member = memberById.get(transaction.createdByMemberId);
-              return (
-                <article
-                  key={transaction.id}
-                  className="transaction-row transaction-row-open"
-                  role="button"
-                  tabIndex={0}
-                  aria-label={`Open details for ${transaction.title}`}
-                  onClick={() => onOpenTransaction(transaction)}
-                  onKeyDown={(event) => activateTransactionOnKeyDown(event, () => onOpenTransaction(transaction))}
-                >
-                  <div className="transaction-main">
-                    <div className={`transaction-icon ${transaction.type}`}>
-                      {transaction.type === "income" ? (
-                        <ArrowUpCircle size={18} aria-hidden="true" />
-                      ) : (
-                        <ArrowDownCircle size={18} aria-hidden="true" />
-                      )}
-                    </div>
-                    <div>
-                      <strong>{transaction.title}</strong>
-                      <div className="transaction-main-meta">
-                        <span className="category-pill" style={categoryPillStyle(transaction.category)}>
-                          {categoryName(transaction.category)}
-                        </span>
-                        {isUpcomingTransaction(transaction) && <span className="upcoming-pill">Upcoming</span>}
-                      </div>
-                      <span className="transaction-mobile-context">
-                        {formatShortDate(transaction.date)} · {member?.displayName ?? "Member unavailable"}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="transaction-member">
-                    {member ? <MemberBadge member={member} /> : null}
-                    <span>{member?.displayName ?? "Member unavailable"}</span>
-                  </div>
-                  <div className={`transaction-amount ${transaction.type}`}>
-                    <strong>
-                      {transaction.type === "expense" ? "-" : "+"}
-                      {formatAmountNumber(transaction.amount, settings.currencyCode)}
-                    </strong>
-                  </div>
-                  <time className="transaction-date" dateTime={transaction.date}>
-                    {formatDateLabel(transaction.date)}
-                  </time>
-                  <button
-                    className="icon-button subtle"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onDelete(transaction.id);
-                    }}
-                    aria-label={`Delete ${transaction.title}${transaction.recurrenceRule?.startsWith("monthly") ? " recurring series" : ""}`}
-                    type="button"
-                    disabled={financialReadOnly || !canDelete(transaction)}
-                    title={
-                      financialReadOnly || !canDelete(transaction)
-                        ? mutationReadOnlyMessage
-                        : transaction.recurrenceRule?.startsWith("monthly")
-                          ? "Delete recurring series"
-                          : "Delete transaction"
-                    }
+          Array.from(days).map(([day, items]) => (
+            <section className="activity-day" key={day}>
+              <DayHeader day={day} today={today} items={items} currency={settings.currencyCode} memberId={memberId} upcoming={showUpcoming} />
+              {items.map((transaction) => {
+                const member = memberById.get(transaction.createdByMemberId);
+                return (
+                  <article
+                    key={transaction.id}
+                    className="transaction-row transaction-row-open"
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Open details for ${transaction.title}`}
+                    onClick={() => onOpenTransaction(transaction)}
+                    onKeyDown={(event) => activateTransactionOnKeyDown(event, () => onOpenTransaction(transaction))}
                   >
-                    <Trash2 size={17} aria-hidden="true" />
-                  </button>
-                </article>
-              );
-            })}
-          </>
+                    <div className="transaction-main">
+                      <div className={`transaction-icon ${transaction.type}`}>
+                        {transaction.type === "income" ? (
+                          <ArrowUpCircle size={18} aria-hidden="true" />
+                        ) : (
+                          <ArrowDownCircle size={18} aria-hidden="true" />
+                        )}
+                      </div>
+                      <div>
+                        <strong>{transaction.title}</strong>
+                        <div className="transaction-main-meta">
+                          <span className="category-pill" style={categoryPillStyle(transaction.category)}>
+                            {categoryName(transaction.category)}
+                          </span>
+                        </div>
+                        <span className="transaction-mobile-context">
+                          {member?.displayName ?? "Member unavailable"}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="transaction-member">
+                      {member ? <MemberBadge member={member} /> : null}
+                      <span>{member?.displayName ?? "Member unavailable"}</span>
+                    </div>
+                    <div className={`transaction-amount ${transaction.type}`}>
+                      <strong>
+                        {transaction.type === "expense" ? "-" : "+"}
+                        {formatAmountNumber(transaction.amount, settings.currencyCode)}
+                      </strong>
+                    </div>
+                    <button
+                      className="icon-button subtle"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onDelete(transaction.id);
+                      }}
+                      aria-label={`Delete ${transaction.title}${transaction.recurrenceRule?.startsWith("monthly") ? " recurring series" : ""}`}
+                      type="button"
+                      disabled={financialReadOnly || !canDelete(transaction)}
+                      title={
+                        financialReadOnly || !canDelete(transaction)
+                          ? mutationReadOnlyMessage
+                          : transaction.recurrenceRule?.startsWith("monthly")
+                            ? "Delete recurring series"
+                            : "Delete transaction"
+                      }
+                    >
+                      <Trash2 size={17} aria-hidden="true" />
+                    </button>
+                  </article>
+                );
+              })}
+            </section>
+          ))
         )}
       </div>
     </section>
@@ -4474,64 +4538,51 @@ function TransactionDetailDialog({
 
 function TransactionList({
   transactions,
+  hideDate = false,
   settings,
   members,
-  onOpenTransaction,
-  emptyMessage,
-  emptyActionLabel,
-  onEmptyAction
+  onOpenTransaction
 }: {
   transactions: BudgetTransaction[];
+  hideDate?: boolean;
   settings: BudgetSettings;
   members: BudgetMember[];
   onOpenTransaction: (transaction: BudgetTransaction) => void;
-  emptyMessage?: string;
-  emptyActionLabel?: string;
-  onEmptyAction?: () => void;
 }) {
   const memberById = new Map(members.map((member) => [member.id, member]));
 
   return (
     <div className="compact-list">
-      {transactions.length === 0 ? (
-        <div className="empty-state">
-          <span>{emptyMessage ?? "No transactions in this view."}</span>
-          {emptyActionLabel && onEmptyAction && (
-            <button className="text-action" type="button" onClick={onEmptyAction}>{emptyActionLabel}</button>
-          )}
-        </div>
-      ) : (
-        transactions.map((transaction) => {
-          const member = memberById.get(transaction.createdByMemberId);
-          return (
-            <div
-              key={transaction.id}
-              className="compact-row compact-row-open"
-              role="button"
-              tabIndex={0}
-              aria-label={`Open details for ${transaction.title}`}
-              onClick={() => onOpenTransaction(transaction)}
-              onKeyDown={(event) => activateTransactionOnKeyDown(event, () => onOpenTransaction(transaction))}
-            >
-              <span className={`transaction-icon ${transaction.type}`} aria-hidden="true">
-                {transaction.type === "income" ? <ArrowUpCircle size={17} /> : <ArrowDownCircle size={17} />}
+      {transactions.map((transaction) => {
+        const member = memberById.get(transaction.createdByMemberId);
+        return (
+          <div
+            key={transaction.id}
+            className="compact-row compact-row-open"
+            role="button"
+            tabIndex={0}
+            aria-label={`Open details for ${transaction.title}`}
+            onClick={() => onOpenTransaction(transaction)}
+            onKeyDown={(event) => activateTransactionOnKeyDown(event, () => onOpenTransaction(transaction))}
+          >
+            <span className={`transaction-icon ${transaction.type}`} aria-hidden="true">
+              {transaction.type === "income" ? <ArrowUpCircle size={17} /> : <ArrowDownCircle size={17} />}
+            </span>
+            <div>
+              <strong>{transaction.title}</strong>
+              <span>
+                {categoryName(transaction.category)} · {member ? member.displayName : "Member unavailable"}
               </span>
-              <div>
-                <strong>{transaction.title}</strong>
-                <span>
-                  {categoryName(transaction.category)} · {member ? member.displayName : "Member unavailable"}
-                </span>
-                {isUpcomingTransaction(transaction) && <small className="upcoming-inline">Upcoming</small>}
-              </div>
-              <b className={transaction.type}>
-                {transaction.type === "expense" ? "-" : "+"}
-                {formatAmountNumber(transaction.amount, settings.currencyCode)}
-                <small>{formatShortDate(transaction.date)}</small>
-              </b>
+              {isUpcomingTransaction(transaction) && <small className="upcoming-inline">Upcoming</small>}
             </div>
-          );
-        })
-      )}
+            <b className={transaction.type}>
+              {transaction.type === "expense" ? "-" : "+"}
+              {formatAmountNumber(transaction.amount, settings.currencyCode)}
+              {!hideDate && <small>{formatShortDate(transaction.date)}</small>}
+            </b>
+          </div>
+        );
+      })}
     </div>
   );
 }

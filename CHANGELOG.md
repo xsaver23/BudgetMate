@@ -4,6 +4,14 @@ Dated update history for BudgetMate iOS and web. New published updates use `vYYY
 
 For each future release, add an entry here with user-visible changes, verification, delivery scope, and a source link before publishing its GitHub release.
 
+## v2026.12.13 — 2026-12-13
+
+### Web
+
+- Dashboard now shows spending through today and recent activity grouped by day. Budget keeps its full-month forecast.
+- Transactions opens on recent activity with daily spending and separate net totals on days with income. Select Upcoming to see scheduled items.
+- Verified with 58 web tests, the production build and browser checks at four viewport widths.
+
 ## v2026.11.02 — 2026-11-02
 
 [Release changes](https://github.com/xsaver23/BudgetMate/pull/29) · [Source commit](https://github.com/xsaver23/BudgetMate/commit/9bc564b27e435b02498be89698fb937e93844a45)

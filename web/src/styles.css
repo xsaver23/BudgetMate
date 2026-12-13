@@ -414,7 +414,6 @@ h2 {
 .sidebar-label,
 .eyebrow,
 .metric-label,
-.transaction-head,
 .context-label {
   color: var(--muted);
   font-size: 11px;
@@ -787,6 +786,7 @@ textarea::placeholder {
 }
 
 .kpi-band,
+.settle-panel,
 .insight-panel {
   grid-column: 1 / -1;
 }
@@ -1119,8 +1119,7 @@ textarea::placeholder {
 }
 
 .recent-panel,
-.category-panel,
-.upcoming-panel {
+.category-panel {
   min-width: 0;
 }
 
@@ -1402,6 +1401,7 @@ textarea::placeholder {
 }
 
 .transactions-view {
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: 0;
 }
@@ -1423,10 +1423,74 @@ textarea::placeholder {
   white-space: nowrap;
 }
 
-.table-panel {
-  padding: 0;
-  overflow: hidden;
-  border-radius: 0 0 12px 12px;
+.activity-heading,
+.day-heading,
+.day-heading > span {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.activity-heading {
+  align-items: center;
+  margin-top: 18px;
+  min-height: 44px;
+}
+
+.activity-heading h2,
+.day-heading {
+  margin: 0;
+  font-family: ui-rounded, "Hanken Grotesk", system-ui, sans-serif;
+  font-size: 18px;
+  font-weight: 750;
+}
+
+.day-heading {
+  margin: 0 2px 10px;
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.day-heading > span {
+  margin-left: auto;
+  justify-content: flex-end;
+  overflow-wrap: anywhere;
+}
+
+.day-heading small {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.activity-day + .activity-day {
+  margin-top: 22px;
+}
+
+.recent-panel .day-heading {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 15px;
+  margin-bottom: 0;
+}
+
+.activity-list {
+  margin-top: 12px;
+}
+
+.activity-list .transaction-row {
+  background: var(--panel);
+  border: 1px solid var(--hairline-2);
+  border-radius: 18px;
+  margin-top: 8px;
+  padding: 12px;
+}
+
+.transaction-main > div:last-child,
+.compact-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .transaction-summary-strip {
@@ -1434,8 +1498,9 @@ textarea::placeholder {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0;
   padding: 14px 20px 18px;
-  border-right: 1px solid var(--hairline);
-  border-left: 1px solid var(--hairline);
+  border: 1px solid var(--hairline);
+  border-top: 0;
+  border-radius: 0 0 12px 12px;
   background: var(--panel);
 }
 
@@ -1481,36 +1546,11 @@ textarea::placeholder {
   white-space: nowrap;
 }
 
-.transaction-head,
 .transaction-row {
   display: grid;
-  grid-template-columns: minmax(260px, 1fr) 150px 150px 130px 44px;
+  grid-template-columns: minmax(0, 1fr) 180px 150px 44px;
   gap: 16px;
   align-items: center;
-}
-
-.transaction-head {
-  min-height: 38px;
-  padding: 0 20px;
-  border-bottom: 1px solid var(--hairline-2);
-  background: var(--canvas-2);
-  color: var(--muted-2);
-  font-size: 10.5px;
-}
-
-.transaction-head span:nth-child(3),
-.transaction-head span:nth-child(4) {
-  text-align: right;
-}
-
-.transaction-row {
-  min-height: 62px;
-  padding: 13px 20px;
-  border-bottom: 1px solid var(--row-border);
-}
-
-.transaction-row:last-child {
-  border-bottom: 0;
 }
 
 .transaction-main {
@@ -1536,19 +1576,6 @@ textarea::placeholder {
   display: none;
   color: var(--muted);
   font-size: 11.5px;
-}
-
-.upcoming-pill {
-  display: inline-flex;
-  align-items: center;
-  min-height: 26px;
-  padding: 4px 8px;
-  border: 1px solid var(--amber-border);
-  border-radius: 999px;
-  color: var(--amber-text);
-  background: var(--amber-tint);
-  font-size: 11px;
-  font-weight: 700;
 }
 
 .category-pill {
@@ -1590,12 +1617,12 @@ textarea::placeholder {
   font-size: 9.5px;
 }
 
-.transaction-amount,
-.transaction-date {
+.transaction-amount {
   text-align: right;
 }
 
 .transaction-amount strong {
+  overflow-wrap: anywhere;
   display: block;
   color: var(--ink);
   font-size: 14px;
@@ -1604,11 +1631,6 @@ textarea::placeholder {
 
 .transaction-amount.income strong {
   color: var(--green-text);
-}
-
-.transaction-date {
-  color: var(--muted);
-  font-size: 12.5px;
 }
 
 .budget-layout {
@@ -2806,7 +2828,7 @@ textarea::placeholder {
   .ghost-button:hover,
   .icon-button:hover,
   .member-chip:hover,
-  .transaction-row:hover,
+  .activity-list .transaction-row:hover,
   .compact-row:hover,
   .breakdown-row:hover {
     background: var(--hover-surface);
@@ -2888,7 +2910,6 @@ textarea::placeholder {
   }
 
   .category-panel,
-  .upcoming-panel,
   .recent-panel,
   .settle-panel,
   .insight-panel,
@@ -2896,12 +2917,8 @@ textarea::placeholder {
     grid-column: auto;
   }
 
-  .transaction-head {
-    display: none;
-  }
-
   .transaction-row {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto 44px;
     gap: 10px;
   }
 
@@ -2909,8 +2926,7 @@ textarea::placeholder {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
-  .transaction-member,
-  .transaction-date {
+  .transaction-member {
     display: none;
   }
 
@@ -3053,15 +3069,37 @@ textarea::placeholder {
   }
 
   .dashboard-grid,
-  .transactions-view,
   .budget-layout,
   .settings-grid {
     gap: 14px;
     padding-top: 18px;
   }
 
+  .transactions-view {
+    padding-top: 18px;
+  }
+
+  .transactions-view .toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    gap: 8px;
+    padding: 12px;
+  }
+
+  .toolbar .search-control,
+  .toolbar-count {
+    grid-column: 1 / -1;
+  }
+
+  .toolbar .select-control {
+    min-width: 0;
+    padding-inline: 8px;
+    gap: 4px;
+    font-size: 13px;
+  }
+
   .transaction-summary-strip {
-    padding: 14px 16px 16px;
+    padding: 0 12px 12px;
   }
 
   .transaction-summary-metric {
@@ -3069,6 +3107,8 @@ textarea::placeholder {
   }
 
   .transaction-summary-metric > strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
     font-size: clamp(13px, 3.7vw, 16px);
   }
 
@@ -3116,7 +3156,7 @@ textarea::placeholder {
   }
 
   .transaction-row {
-    grid-template-columns: minmax(0, 1fr) auto 32px;
+    grid-template-columns: minmax(0, 1fr) fit-content(42%) 32px;
     gap: 10px;
     min-height: 66px;
   }
@@ -3221,7 +3261,6 @@ textarea::placeholder {
   }
 
   .dashboard-grid,
-  .transactions-view,
   .budget-layout,
   .settings-grid {
     gap: 12px;
