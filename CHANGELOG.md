@@ -4,6 +4,29 @@ Dated update history for BudgetMate iOS and web. New published updates use `vYYY
 
 For each future release, add an entry here with user-visible changes, verification, delivery scope, and a source link before publishing its GitHub release.
 
+## v2027.01.01 — 2027-01-01
+
+[Web app](https://budgetmate.pages.dev/) · [Source changes](https://github.com/xsaver23/BudgetMate/compare/e2324bbc94cb7ed96b97ccbbfb1f7606c70e3c35...d3dda36d275b066afacb649e171789dc2cc222ff)
+
+### iOS
+
+- Split expenses work when the payer is excluded. Invalid edits preserve existing shares.
+- Midnight expenses count in one month. Recurring end dates remain inclusive.
+- Retrying sync avoids duplicate transactions and settlements while protecting unsynced edits.
+- Unreadable stores can produce a support-only archive when corruption is confirmed. Unverified copies cannot authorize reset or restore.
+
+### Web
+
+- Spending and balances include legacy splits with mixed-case member IDs.
+- Local imports check the ledger before confirmation and retain a rollback copy.
+- Editors warn when another session changes or deletes a transaction. Refreshes preserve the latest accessible budget selection.
+
+### Both clients
+
+- Conflicting financial edits can be reviewed separately while other records continue syncing in builds with shared writes enabled.
+- Delivery covers Cloudflare Pages and the iOS source. Existing financial-write settings are unchanged. No database migration is included.
+- Local verification passed 208 iOS unit tests, five UI tests on iPhone 18 Pro Max with iOS 27.0, 125 web tests, seven browser scenarios, the production web build and PostgreSQL 17 contract and rollback checks. The authorized legacy-store rehearsal was skipped. Cloud flows used synthetic accounts and simulated responses.
+
 ## v2026.12.13 — 2026-12-13
 
 ### Web
