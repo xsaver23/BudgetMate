@@ -1,3 +1,4 @@
+import CoreData
 import Foundation
 import SwiftData
 import XCTest
@@ -13,12 +14,12 @@ final class SwiftDataSchemaCompatibilityTests: XCTestCase {
             LegacyUnversionedStoreFixture.shippingSchemaContract
         )
         XCTAssertEqual(versionedSchema.version, Schema.Version(1, 0, 0))
-        XCTAssertEqual(BudgetMateSchemaMigrationPlan.schemas.count, 3)
+        XCTAssertEqual(BudgetMateSchemaMigrationPlan.schemas.count, 4)
         XCTAssertEqual(
             ObjectIdentifier(BudgetMateSchemaMigrationPlan.schemas[0]),
             ObjectIdentifier(BudgetMateSchemaV1.self)
         )
-        XCTAssertEqual(BudgetMateSchemaMigrationPlan.stages.count, 2)
+        XCTAssertEqual(BudgetMateSchemaMigrationPlan.stages.count, 3)
 
         let transaction = try XCTUnwrap(versionedSchema.entitiesByName["Transaction"])
         let splits = try XCTUnwrap(transaction.relationshipsByName["splits"])
@@ -49,7 +50,8 @@ final class SwiftDataSchemaCompatibilityTests: XCTestCase {
             [
                 Schema.Version(1, 0, 0),
                 Schema.Version(2, 0, 0),
-                Schema.Version(3, 0, 0)
+                Schema.Version(3, 0, 0),
+                Schema.Version(4, 0, 0)
             ]
         )
 
@@ -94,7 +96,8 @@ final class SwiftDataSchemaCompatibilityTests: XCTestCase {
             [
                 Schema.Version(1, 0, 0),
                 Schema.Version(2, 0, 0),
-                Schema.Version(3, 0, 0)
+                Schema.Version(3, 0, 0),
+                Schema.Version(4, 0, 0)
             ]
         )
 
@@ -171,6 +174,122 @@ final class SwiftDataSchemaCompatibilityTests: XCTestCase {
             XCTAssertNil(migratedSettlement.createdByUserId)
             XCTAssertNil(migratedSettlement.rowVersion)
             XCTAssertNil(migratedSettlement.lastMutationId)
+        }
+    }
+
+    func testVersionedV3StoreMigratesToV4WithRelationshipsAndDirtyRows() throws {
+        let location = try makeStoreLocation()
+        defer { try? FileManager.default.removeItem(at: location.directory) }
+        let schema = Schema(versionedSchema: BudgetMateSchemaV3.self)
+        let member = UUID()
+        let record = UUID()
+        let splitId = UUID()
+        let mutation = UUID()
+        do {
+            let configuration = ModelConfiguration(
+                "BudgetMateV3Fixture", schema: schema, url: location.storeURL, cloudKitDatabase: .none
+            )
+            let container = try ModelContainer(for: schema, configurations: [configuration])
+            let transaction = BudgetMateSchemaV3.Transaction(
+                id: record, title: "Existing local edit", amount: 20, type: .expense, category: .food,
+                createdByMemberId: member, createdByUserId: member, rowVersion: 7, lastMutationId: mutation
+            )
+            transaction.needsSync = true
+            container.mainContext.insert(transaction)
+            let split = BudgetMateSchemaV3.TransactionSplit(
+                id: splitId, memberId: member, amount: 20, transaction: transaction
+            )
+            container.mainContext.insert(split)
+            try container.mainContext.save()
+        }
+
+        let service = PersistenceRecoveryService(archiveDirectory: location.directory.appendingPathComponent("archives"))
+        let archive = try service.createSupportArchive(
+            for: PersistenceStoreDescriptor(storeURL: location.storeURL, schemaVersion: "3.0.0"),
+            reason: "version 3 fixture"
+        )
+        XCTAssertTrue(archive.isRestorable)
+        _ = try service.verifyArchive(at: archive.archiveURL)
+        _ = try service.verifyArchive(at: archive.archiveURL) // Verification leaves the payload intact.
+
+        try withVersionedStore(at: location.storeURL) { context in
+            let row = try XCTUnwrap(context.fetch(FetchDescriptor<Transaction>()).first)
+            XCTAssertEqual(row.id, record)
+            XCTAssertEqual(row.rowVersion, 7)
+            XCTAssertEqual(row.lastMutationId, mutation)
+            XCTAssertTrue(row.needsSync)
+            XCTAssertEqual(row.splits.map(\.id), [splitId])
+            XCTAssertEqual(row.splits.first?.transaction?.id, record)
+            XCTAssertTrue(try context.fetch(FetchDescriptor<PendingFinancialChange>()).isEmpty)
+        }
+    }
+
+    func testInstalledV4StoreOpensViaProductionStartupTwice() throws {
+        let location = try makeStoreLocation()
+        defer { try? FileManager.default.removeItem(at: location.directory) }
+        let record = UUID()
+        let member = UUID()
+        let splitID = UUID()
+        try autoreleasepool {
+            let schema = Schema(versionedSchema: BudgetMateSchemaV4.self)
+            let configuration = ModelConfiguration(
+                "InstalledV4", schema: schema, url: location.storeURL, cloudKitDatabase: .none
+            )
+            let container = try ModelContainer(for: schema, configurations: [configuration])
+            let row = BudgetMateSchemaV4.Transaction(
+                id: record, title: "Saved expense", amount: 15, type: .expense,
+                category: .food, createdByMemberId: member
+            )
+            container.mainContext.insert(row)
+            container.mainContext.insert(BudgetMateSchemaV4.TransactionSplit(
+                id: splitID, memberId: member, amount: 15, transaction: row
+            ))
+            try container.mainContext.save()
+        }
+        // Pin the deployed model independently of the current app's aliases.
+        let metadata = try NSPersistentStoreCoordinator.metadataForPersistentStore(
+            ofType: NSSQLiteStoreType, at: location.storeURL, options: [NSReadOnlyPersistentStoreOption: true]
+        )
+        XCTAssertEqual(metadata["NSStoreModelVersionChecksumKey"] as? String, "p4irjchb/6WYyNsmI0WqsoELUVak8FpbnIW17vgQjdk=")
+        for _ in 0..<2 {
+            try autoreleasepool {
+                let startup = PersistenceStartupCoordinator(factory: LivePersistenceContainerFactory(storeURL: location.storeURL))
+                let context = try XCTUnwrap(startup.readySession?.container.mainContext)
+                let rows = try context.fetch(FetchDescriptor<Transaction>())
+                XCTAssertEqual(rows.count, 1)
+                let row = try XCTUnwrap(rows.first)
+                XCTAssertEqual(row.id, record)
+                XCTAssertEqual(row.amount, 15)
+                XCTAssertEqual(row.splits.map(\.id), [splitID])
+                XCTAssertEqual(row.splits.first?.transaction?.id, record)
+            }
+        }
+    }
+
+    func testV4PendingEditsAreProtectedBeforeStartupAndSync() throws {
+        let location = try makeStoreLocation()
+        defer { try? FileManager.default.removeItem(at: location.directory) }
+        let record = UUID()
+        try withVersionedStore(at: location.storeURL) { context in
+            let edit = PendingFinancialChange(
+                entityKind: "transaction", recordId: record, actorId: UUID(), budgetId: UUID(), baseVersion: 1
+            )
+            edit.isDeletion = true
+            context.insert(edit)
+            try context.save()
+        }
+        let coordinator = PersistenceStartupCoordinator(
+            factory: LivePersistenceContainerFactory(storeURL: location.storeURL),
+            recoveryService: PersistenceRecoveryService(archiveDirectory: location.directory.appendingPathComponent("archives"))
+        )
+        XCTAssertEqual(coordinator.failureContext?.reason, .pendingLegacyChanges)
+        coordinator.createSupportArchive()
+        XCTAssertNil(coordinator.verifiedArchiveURL)
+        coordinator.resetLocalCache()
+        try withVersionedStore(at: location.storeURL) { context in
+            let edits = try context.fetch(FetchDescriptor<PendingFinancialChange>())
+            XCTAssertEqual(edits.map(\.recordId), [record])
+            XCTAssertTrue(try XCTUnwrap(edits.first).isDeletion)
         }
     }
 

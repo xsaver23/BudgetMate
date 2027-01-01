@@ -117,6 +117,10 @@ final class PersistenceStartupCoordinator: ObservableObject {
                 isSupportOnly = true
             }
             latestArchiveURL = result.archiveURL
+            if context.reason == .pendingLegacyChanges {
+                feedbackMessage = "Support archive created. Restore and reset are blocked to protect unsynced edits."
+                return
+            }
             verifiedArchiveURL = result.isRestorable ? result.archiveURL : nil
             if isSupportOnly {
                 feedbackMessage = "Support-only archive created. The local store is unreadable, so this archive cannot be used to restore or reset local data."
@@ -133,7 +137,7 @@ final class PersistenceStartupCoordinator: ObservableObject {
     }
 
     func restoreArchive(at archiveURL: URL) {
-        guard let context = failureContext, !isWorking else { return }
+        guard let context = failureContext, context.reason != .pendingLegacyChanges, !isWorking else { return }
         isWorking = true
         feedbackMessage = nil
         verifiedArchiveURL = nil

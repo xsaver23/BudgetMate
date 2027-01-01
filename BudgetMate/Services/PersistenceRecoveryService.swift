@@ -425,6 +425,7 @@ private final class LegacySQLiteReader {
 final class PersistenceRecoveryService {
     static let archiveFormatVersion = 1
     private static let legacySchemaVersion = "1.0.0"
+    private static let previousSchemaVersion = "3.0.0"
     private static let replacementJournalSuffix = ".budgetmate-replacement.json"
 
     private let fileManager: FileManager
@@ -804,7 +805,7 @@ final class PersistenceRecoveryService {
             let snapshot: PersistenceStoreSnapshot?
             switch manifest.schemaVersion {
             case Self.legacySchemaVersion: snapshot = try? validateLegacyStore(at: copy)
-            case BudgetMateSchema.currentVersionString: snapshot = try? validateCurrentStore(at: copy)
+            case Self.previousSchemaVersion, BudgetMateSchema.currentVersionString: snapshot = try? validateCurrentStore(at: copy)
             default: throw PersistenceRecoveryError.unsupportedArchive
             }
             guard snapshot == expectedSnapshot else { throw PersistenceRecoveryError.storeValidationFailed }
@@ -1638,7 +1639,7 @@ final class PersistenceRecoveryService {
             from: Data(contentsOf: manifestURL)
         )
         guard manifest.archiveFormatVersion == Self.archiveFormatVersion,
-              ["1.0.0", BudgetMateSchema.currentVersionString].contains(manifest.schemaVersion),
+              [Self.legacySchemaVersion, Self.previousSchemaVersion, BudgetMateSchema.currentVersionString].contains(manifest.schemaVersion),
               !manifest.files.isEmpty,
               manifest.files.filter({ $0.kind == "primary" }).count == 1 else {
             throw PersistenceRecoveryError.unsupportedArchive
@@ -1770,7 +1771,7 @@ final class PersistenceRecoveryService {
         primaryURL: URL
     ) throws {
         guard let status = manifest.legacyMetadataStatus else { return }
-        guard manifest.schemaVersion == BudgetMateSchema.currentVersionString,
+        guard [Self.previousSchemaVersion, BudgetMateSchema.currentVersionString].contains(manifest.schemaVersion),
               let sidecarFile = manifest.files.first(where: {
                   $0.targetRelativePath == status.sidecarTargetRelativePath
               }) else {
@@ -1847,6 +1848,11 @@ final class PersistenceRecoveryService {
     ) throws -> PersistenceStoreSnapshot {
         if schemaVersion == Self.legacySchemaVersion {
             return try withIsolatedStore(at: storeURL) { try validateLegacyStore(at: $0) }
+        }
+        if schemaVersion == Self.previousSchemaVersion {
+            // Opening a V3 store may migrate it. Only migrate a scratch copy
+            // while verifying the bytes of an older archive.
+            return try withIsolatedStore(at: storeURL) { try validateCurrentStore(at: $0) }
         }
         guard schemaVersion == BudgetMateSchema.currentVersionString else {
             throw PersistenceRecoveryError.unsupportedArchive

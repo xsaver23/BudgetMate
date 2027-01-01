@@ -1,6 +1,6 @@
 import Foundation
 
-extension BudgetMateSchemaV3.Settlement {
+extension BudgetMateSchemaV4.Settlement {
     func validateForSync() throws {
         guard amount > 0, amount.isFinite else {
             throw BudgetDataValidationError.invalidSettlementAmount

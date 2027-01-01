@@ -1,6 +1,6 @@
 import Foundation
 
-extension BudgetMateSchemaV3.TransactionSplit {
+extension BudgetMateSchemaV4.TransactionSplit {
     func validateForSync() throws {
         guard amount > 0, amount.isFinite else {
             throw BudgetDataValidationError.invalidSplitAmount

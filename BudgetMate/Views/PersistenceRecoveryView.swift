@@ -59,6 +59,7 @@ struct PersistenceRecoveryView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .tint(.primary)
                     .accessibilityHint("Create a private archive of the local store for support.")
 
                     Button {
@@ -68,6 +69,8 @@ struct PersistenceRecoveryView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .tint(.primary)
+                    .disabled(coordinator.failureContext?.reason == .pendingLegacyChanges)
                     .accessibilityHint("Choose a verified BudgetMate support archive to restore.")
 
                     if let archiveURL = coordinator.latestArchiveURL {
@@ -76,6 +79,7 @@ struct PersistenceRecoveryView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
+                        .tint(.primary)
                         .accessibilityHint("Share the support archive using the system share sheet.")
                     }
 
@@ -94,7 +98,11 @@ struct PersistenceRecoveryView: View {
                     )
                 }
 
-                if coordinator.verifiedArchiveURL == nil {
+                if coordinator.failureContext?.reason == .pendingLegacyChanges {
+                    Text("Restore and reset are unavailable while earlier edits are waiting to sync.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else if coordinator.verifiedArchiveURL == nil {
                     Text("Reset Local Cache stays unavailable until a current archive has been verified.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)

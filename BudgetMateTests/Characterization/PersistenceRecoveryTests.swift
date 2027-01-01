@@ -535,7 +535,8 @@ final class PersistenceRecoveryTests: XCTestCase {
     }
 
     func testVerifiedResetProducesEmptyStoreAndPreservesArchive() throws {
-        let storeURL = try makeStore()
+        // Close the fixture writer before fingerprinting its SQLite sidecars.
+        let storeURL = try autoreleasepool { try makeStore() }
         let descriptor = PersistenceController.descriptor(storeURL: storeURL)
         let service = makeService()
         let archive = try service.createSupportArchive(

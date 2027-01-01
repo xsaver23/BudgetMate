@@ -1,6 +1,6 @@
 import SwiftUI
 
-extension BudgetMateSchemaV3.Transaction {
+extension BudgetMateSchemaV4.Transaction {
     /// A projected occurrence is still included in month totals, but belongs
     /// in the Upcoming section rather than Recent activity.
     var isUpcomingTransaction: Bool {

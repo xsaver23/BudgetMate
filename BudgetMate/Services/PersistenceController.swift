@@ -30,6 +30,7 @@ enum PersistenceOpenFailureReason: String, Codable, Sendable {
     case injectedForTesting
     case storeUnavailable
     case incompatibleStore
+    case pendingLegacyChanges
     case interruptedRecovery
     case unknown
 }
@@ -48,6 +49,8 @@ struct PersistenceOpenFailure: Error, LocalizedError, Sendable {
             return "The local data store could not be opened."
         case .incompatibleStore:
             return "The local data store is not compatible with this version."
+        case .pendingLegacyChanges:
+            return "This store has unsynced edits from an earlier build. Keep the store and finish syncing with that build before retrying."
         case .interruptedRecovery:
             return "An interrupted local-data recovery could not be completed safely."
         case .unknown:
@@ -138,6 +141,11 @@ final class PersistenceController {
                 migrationPlan: BudgetMateSchemaMigrationPlan.self,
                 configurations: [configuration]
             )
+            // This branch uses a separate outbox. Never sync over a pending
+            // draft or deletion from the original V4 writer.
+            if !inMemory, try container.mainContext.fetchCount(FetchDescriptor<PendingFinancialChange>()) > 0 {
+                throw PersistenceOpenFailure(descriptor: descriptor, reason: .pendingLegacyChanges)
+            }
             let backfill = try LegacyMoneyBackfillService(
                 currencySource: verifiedCurrencySource
             ).backfill(context: container.mainContext)

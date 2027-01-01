@@ -1,6 +1,6 @@
 import Foundation
 
-extension BudgetMateSchemaV3.Transaction {
+extension BudgetMateSchemaV4.Transaction {
     static func normalizedTitle(_ title: String) -> String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Untitled" : trimmed
