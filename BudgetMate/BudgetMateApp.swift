@@ -34,7 +34,6 @@ struct BudgetMateApp: App {
     @State private var nextAutoSyncAllowedAtByScope: [String: Date] = [:]
     @State private var autoSyncScopesInFlight: Set<String> = []
     @State private var deferredAutoSyncScopes: Set<String> = []
-    @State private var duplicatePruningCompletedScopes: Set<String> = []
     @State private var launchBootstrapPreparedScopes: Set<String> = []
     @State private var loggedLaunchMilestones: Set<String> = []
     @State private var foregroundRefreshTask: Task<Void, Never>?
@@ -554,18 +553,10 @@ struct BudgetMateApp: App {
             let settlementDescriptor = FetchDescriptor<Settlement>(
                 predicate: #Predicate { $0.ownerUserId == budgetScopeId }
             )
-            let fetchedTransactions = try context.fetch(transactionDescriptor)
-            let fetchedSettlements = try context.fetch(settlementDescriptor)
-            if duplicatePruningCompletedScopes.contains(syncKey) {
-                transactions = fetchedTransactions
-                settlements = fetchedSettlements
-            } else {
-                // UUID duplication is legacy-store repair work, not something
-                // that should sort every transaction during each periodic sync.
-                transactions = pruneDuplicateTransactions(fetchedTransactions, in: context)
-                settlements = pruneDuplicateSettlements(fetchedSettlements, in: context)
-                duplicatePruningCompletedScopes.insert(syncKey)
-            }
+            // Reconcile copies once, inside the scoped sync merge. Discarding
+            // rows by date here can lose an older-dated, unsynced local edit.
+            transactions = try context.fetch(transactionDescriptor)
+            settlements = try context.fetch(settlementDescriptor)
         } catch {
             cloudSyncStore.recordSyncIssue(error, context: "Loading local data for sync")
             return
@@ -771,46 +762,6 @@ struct BudgetMateApp: App {
         let elapsed = ProcessInfo.processInfo.systemUptime - launchStartedAtUptime
         Self.launchLogger.notice("\(milestone, privacy: .public) after \(elapsed, privacy: .public) seconds")
         return true
-    }
-
-    @MainActor
-    private func pruneDuplicateTransactions(_ transactions: [Transaction], in context: ModelContext) -> [Transaction] {
-        var keptTransactions: [UUID: Transaction] = [:]
-
-        for transaction in transactions.sorted(by: newestTransactionFirst) {
-            if keptTransactions[transaction.id] == nil {
-                keptTransactions[transaction.id] = transaction
-            } else {
-                context.delete(transaction)
-            }
-        }
-
-        return keptTransactions.values.sorted(by: newestTransactionFirst)
-    }
-
-    private func newestTransactionFirst(_ lhs: Transaction, _ rhs: Transaction) -> Bool {
-        if lhs.date != rhs.date {
-            return lhs.date > rhs.date
-        }
-        if lhs.createdAt != rhs.createdAt {
-            return lhs.createdAt > rhs.createdAt
-        }
-        return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
-    }
-
-    @MainActor
-    private func pruneDuplicateSettlements(_ settlements: [Settlement], in context: ModelContext) -> [Settlement] {
-        var keptSettlements: [UUID: Settlement] = [:]
-
-        for settlement in settlements.sorted(by: { $0.date > $1.date }) {
-            if keptSettlements[settlement.id] == nil {
-                keptSettlements[settlement.id] = settlement
-            } else {
-                context.delete(settlement)
-            }
-        }
-
-        return keptSettlements.values.sorted { $0.date > $1.date }
     }
 
     @MainActor

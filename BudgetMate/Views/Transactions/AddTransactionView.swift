@@ -72,7 +72,7 @@ struct AddTransactionView: View {
     }
 
     private var payerId: UUID {
-        selectedMemberId ?? defaultTransactionMember.id
+        selectedMemberId ?? transactionToEdit?.createdByMemberId ?? defaultTransactionMember.id
     }
 
     private var defaultTransactionMember: BudgetMember {
@@ -524,7 +524,7 @@ struct AddTransactionView: View {
         }
     }
 
-    private func participantRow(for member: BudgetMember, equalSharesByMember: [UUID: Double]) -> some View {
+    private func participantRow(for member: BudgetMember, equalSharesByMember: [UUID: Money]) -> some View {
         let isIncluded = viewModel.participants.contains(member.id)
         let isPayer = member.id == payerId
         return HStack(spacing: 12) {
@@ -555,12 +555,11 @@ struct AddTransactionView: View {
             if isIncluded {
                 switch viewModel.splitMethod {
                 case .equally:
-                    Text(CurrencyFormatter.amountString(
-                        equalSharesByMember[member.id] ?? 0,
-                        currencyCode: settingsStore.settings.currencyCode
-                    ))
-                        .font(.roundedBold(15))
-                        .foregroundStyle(AppTheme.textPrimary)
+                    if let share = equalSharesByMember[member.id] {
+                        Text(CurrencyFormatter.amountString(share))
+                            .font(.roundedBold(15))
+                            .foregroundStyle(AppTheme.textPrimary)
+                    }
                 case .custom:
                         TextField(
                             CurrencyFormatter.numberString(
@@ -580,11 +579,12 @@ struct AddTransactionView: View {
         .contentShape(Rectangle())
     }
 
-    private func equalSharesByMember() -> [UUID: Double] {
-        guard let resolved = viewModel.resolvedSplits(
-            payerId: payerId,
-            currencyCode: settingsStore.settings.currencyCode
-        ) else { return [:] }
+    private func equalSharesByMember() -> [UUID: Money] {
+        guard viewModel.splitMethod == .equally,
+              let resolved = viewModel.resolvedMoneySplits(
+                  payerId: payerId,
+                  currencyCode: settingsStore.settings.currencyCode
+              ) else { return [:] }
         return Dictionary(resolved, uniquingKeysWith: { first, _ in first })
     }
 
@@ -613,20 +613,25 @@ struct AddTransactionView: View {
             isSaving = false
             return
         }
-        let member = memberViewModel.members.first(where: { $0.id == selectedMemberId }) ?? defaultTransactionMember
         guard recordMutationDecision.isAllowed else {
             saveErrorMessage = recordMutationDecision.readOnlyMessage
             isSaving = false
             return
         }
         if let transactionToEdit {
-            viewModel.applyChanges(
-                to: transactionToEdit,
-                paidBy: member,
-                currencyCode: settingsStore.settings.currencyCode
-            )
-            transactionToEdit.ownerUserId = authStore.currentBudgetScopeId
-            replaceSplits(for: transactionToEdit, paidBy: member)
+            do {
+                try viewModel.updateTransaction(
+                    transactionToEdit,
+                    in: modelContext,
+                    payerId: payerId,
+                    ownerUserId: authStore.currentBudgetScopeId,
+                    currencyCode: settingsStore.settings.currencyCode
+                )
+            } catch {
+                saveErrorMessage = error.localizedDescription
+                isSaving = false
+                return
+            }
             do {
                 try modelContext.save()
             } catch {
@@ -646,17 +651,20 @@ struct AddTransactionView: View {
             return
         }
 
-        guard let transaction = viewModel.buildTransaction(
-            addedBy: member,
-            createdByUserId: UUID(uuidString: authStore.currentUserScopeId),
-            currencyCode: settingsStore.settings.currencyCode
-        ) else {
+        let transaction: Transaction
+        do {
+            transaction = try viewModel.insertTransaction(
+                in: modelContext,
+                payerId: payerId,
+                createdByUserId: UUID(uuidString: authStore.currentUserScopeId),
+                ownerUserId: authStore.currentBudgetScopeId,
+                currencyCode: settingsStore.settings.currencyCode
+            )
+        } catch {
+            saveErrorMessage = error.localizedDescription
             isSaving = false
             return
         }
-        transaction.ownerUserId = authStore.currentBudgetScopeId
-        modelContext.insert(transaction)
-        insertSplits(for: transaction, paidBy: member)
 
         do {
             try modelContext.save()
@@ -676,31 +684,6 @@ struct AddTransactionView: View {
         dismiss()
     }
 
-    private func replaceSplits(for transaction: Transaction, paidBy member: BudgetMember) {
-        for split in Array(transaction.splits) {
-            modelContext.delete(split)
-        }
-        insertSplits(for: transaction, paidBy: member)
-    }
-
-    private func insertSplits(for transaction: Transaction, paidBy member: BudgetMember) {
-        guard let splits = viewModel.resolvedMoneySplits(
-            payerId: member.id,
-            currencyCode: settingsStore.settings.currencyCode
-        ) else { return }
-        for entry in splits where entry.money.minorUnits > 0 {
-            let amount = MoneyAccounting.doubleValue(of: entry.money)
-            let split = TransactionSplit(
-                memberId: entry.memberId,
-                amount: amount,
-                amountMinorUnits: entry.money.minorUnits,
-                currencyCode: entry.money.currencyCode,
-                transaction: transaction
-            )
-            modelContext.insert(split)
-        }
-    }
-
     private func ensureSelectedMemberIsValid() {
         let ids = Set(memberViewModel.members.map(\.id))
         if let selectedMemberId, ids.contains(selectedMemberId) {
@@ -709,8 +692,13 @@ struct AddTransactionView: View {
         selectedMemberId = transactionToEdit?.createdByMemberId ?? defaultTransactionMember.id
     }
 
-    private var selectedMemberForDisplay: BudgetMember {
-        memberViewModel.members.first(where: { $0.id == payerId }) ?? defaultTransactionMember
+    private var selectedMemberName: String {
+        let id = payerId
+        if let member = memberViewModel.members.first(where: { $0.id == id }) {
+            return member.displayName
+        }
+        let defaultMember = defaultTransactionMember
+        return defaultMember.id == id ? defaultMember.displayName : "Unknown member"
     }
 
     private func memberSelectionMenu(label: String) -> some View {
@@ -731,7 +719,7 @@ struct AddTransactionView: View {
                 Text(label)
                     .foregroundStyle(.primary)
                 Spacer(minLength: 8)
-                Text(selectedMemberForDisplay.displayName)
+                Text(selectedMemberName)
                     .foregroundStyle(AppTheme.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -744,7 +732,7 @@ struct AddTransactionView: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
-        .accessibilityValue(selectedMemberForDisplay.displayName)
+        .accessibilityValue(selectedMemberName)
         .accessibilityHint("Choose the member for this transaction.")
         .accessibilityIdentifier(
             label == "Paid By" ? "transactionEditor.paidBy" : "transactionEditor.incomeFor"

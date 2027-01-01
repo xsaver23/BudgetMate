@@ -281,6 +281,39 @@ export async function replayGateCFinancialMutations(userId: string) {
   return flushGateCFinancialOutbox(userId);
 }
 
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function normalizeCloudId(value: string): string {
+  const trimmed = value.trim();
+  return uuidPattern.test(trimmed) ? trimmed.toLowerCase() : value;
+}
+
+function normalizeOptionalCloudId(value?: string | null): string | undefined {
+  if (value == null) return undefined;
+  return normalizeCloudId(value);
+}
+
+function normalizeMember(member: BudgetMember): BudgetMember {
+  return {
+    ...member,
+    id: normalizeCloudId(member.id),
+    budgetId: normalizeCloudId(member.budgetId),
+    authUserId: normalizeOptionalCloudId(member.authUserId)
+  };
+}
+
+function normalizeAliasMap(aliases: Map<string, string>): Map<string, string> {
+  const normalized = new Map<string, string>();
+  for (const [key, value] of aliases.entries()) {
+    normalized.set(normalizeCloudId(key), normalizeCloudId(value));
+  }
+  return normalized;
+}
+
+function normalizeIdSet(ids: Set<string>): Set<string> {
+  return new Set(Array.from(ids, (id) => normalizeCloudId(id)));
+}
+
 function normalizeEmail(email?: string | null) {
   const normalized = email?.trim().toLowerCase() ?? "";
   return normalized || undefined;
@@ -302,8 +335,8 @@ function safeName(user: User) {
 
 function mapBudget(row: BudgetRow): Budget {
   return {
-    id: row.id,
-    ownerUserId: row.owner_user_id,
+    id: normalizeCloudId(row.id),
+    ownerUserId: normalizeCloudId(row.owner_user_id),
     name: row.name,
     createdAt: row.created_at ?? swiftISODate(),
     updatedAt: row.updated_at ?? row.created_at ?? swiftISODate()
@@ -314,7 +347,7 @@ function mapSettings(row: SettingsRow): BudgetSettings {
   const categoryBudgets = row.category_budgets ?? {};
   const legacyMonthlyBudget = Number(row.monthly_budget);
   return {
-    budgetId: row.budget_id,
+    budgetId: normalizeCloudId(row.budget_id),
     currencyCode: normalizedCurrencyCode(row.currency_code ?? "USD"),
     appearance: row.appearance ?? "system",
     categoryBudgets:
@@ -325,15 +358,15 @@ function mapSettings(row: SettingsRow): BudgetSettings {
   };
 }
 
-function mapMember(row: MemberRow): BudgetMember {
+export function mapMember(row: MemberRow): BudgetMember {
   return {
-    id: row.id,
-    budgetId: row.budget_id,
+    id: normalizeCloudId(row.id),
+    budgetId: normalizeCloudId(row.budget_id),
     displayName: row.display_name,
     email: row.email ?? undefined,
     initials: row.initials,
     color: row.color,
-    authUserId: row.auth_user_id ?? undefined,
+    authUserId: normalizeOptionalCloudId(row.auth_user_id),
     role: row.role,
     inviteStatus: row.invite_status,
     joinedDate: row.joined_date ?? undefined,
@@ -342,24 +375,27 @@ function mapMember(row: MemberRow): BudgetMember {
 }
 
 function memberRoleKey(budgetId: string, userId: string) {
-  return `${budgetId}:${userId}`;
+  return `${normalizeCloudId(budgetId)}:${normalizeCloudId(userId)}`;
 }
 
 function memberIdentityKeys(member: BudgetMember) {
-  const keys = [`id:${member.budgetId}:${member.id}`];
+  const budgetId = normalizeCloudId(member.budgetId);
+  const memberId = normalizeCloudId(member.id);
+  const authUserId = normalizeOptionalCloudId(member.authUserId);
+  const keys = [`id:${budgetId}:${memberId}`];
   const normalizedEmail = normalizeEmail(member.email);
 
-  if (member.authUserId) {
-    keys.push(`auth:${member.budgetId}:${member.authUserId}`);
+  if (authUserId) {
+    keys.push(`auth:${budgetId}:${authUserId}`);
   }
   if (normalizedEmail) {
-    keys.push(`email:${member.budgetId}:${normalizedEmail}`);
+    keys.push(`email:${budgetId}:${normalizedEmail}`);
   }
 
   return keys;
 }
 
-function applyMembershipRoles(members: BudgetMember[], memberships: MembershipRow[]) {
+export function applyMembershipRoles(members: BudgetMember[], memberships: MembershipRow[]) {
   const rolesByBudgetUser = new Map<string, MemberRole>();
 
   memberships
@@ -368,7 +404,8 @@ function applyMembershipRoles(members: BudgetMember[], memberships: MembershipRo
       rolesByBudgetUser.set(memberRoleKey(membership.budget_id, membership.user_id), membership.role);
     });
 
-  return members.map((member) => {
+  return members.map((rawMember) => {
+    const member = normalizeMember(rawMember);
     const membershipRole = member.authUserId
       ? rolesByBudgetUser.get(memberRoleKey(member.budgetId, member.authUserId))
       : undefined;
@@ -391,13 +428,19 @@ function memberPreferenceScore(member: BudgetMember) {
 }
 
 function usesDedicatedMemberId(member: BudgetMember) {
-  return !!member.authUserId && member.id !== member.authUserId;
+  const authUserId = normalizeOptionalCloudId(member.authUserId);
+  return !!authUserId && normalizeCloudId(member.id) !== authUserId;
 }
 
 function representsSamePerson(left: BudgetMember, right: BudgetMember) {
-  if (left.id === right.id) return true;
-  if (left.authUserId && (left.authUserId === right.authUserId || left.authUserId === right.id)) return true;
-  if (right.authUserId && right.authUserId === left.id) return true;
+  if (normalizeCloudId(left.budgetId) !== normalizeCloudId(right.budgetId)) return false;
+  const leftId = normalizeCloudId(left.id);
+  const rightId = normalizeCloudId(right.id);
+  const leftAuthUserId = normalizeOptionalCloudId(left.authUserId);
+  const rightAuthUserId = normalizeOptionalCloudId(right.authUserId);
+  if (leftId === rightId) return true;
+  if (leftAuthUserId && (leftAuthUserId === rightAuthUserId || leftAuthUserId === rightId)) return true;
+  if (rightAuthUserId && rightAuthUserId === leftId) return true;
   const leftEmail = normalizeEmail(left.email);
   const rightEmail = normalizeEmail(right.email);
   return !!leftEmail && leftEmail === rightEmail;
@@ -419,8 +462,10 @@ function preferredMember(members: BudgetMember[]) {
 }
 
 function mergeMemberIdentity(left: BudgetMember, right: BudgetMember): BudgetMember {
-  const preferred = preferredMember([left, right]) ?? left;
-  const fallback = preferred === left ? right : left;
+  const normalizedLeft = normalizeMember(left);
+  const normalizedRight = normalizeMember(right);
+  const preferred = preferredMember([normalizedLeft, normalizedRight]) ?? normalizedLeft;
+  const fallback = preferred === normalizedLeft ? normalizedRight : normalizedLeft;
 
   return {
     ...preferred,
@@ -435,11 +480,12 @@ function mergeMemberIdentity(left: BudgetMember, right: BudgetMember): BudgetMem
   };
 }
 
-function deduplicateMembersForBudget(members: BudgetMember[]) {
+export function deduplicateMembersForBudget(members: BudgetMember[]) {
   const membersByKey = new Map<string, BudgetMember>();
   const primaryKeyByKey = new Map<string, string>();
 
-  for (const member of members) {
+  for (const rawMember of members) {
+    const member = normalizeMember(rawMember);
     const keys = memberIdentityKeys(member);
     const existingPrimaryKey = keys.map((key) => primaryKeyByKey.get(key)).find(Boolean);
 
@@ -470,8 +516,12 @@ function deduplicateMembersForBudget(members: BudgetMember[]) {
 
 function memberAliasMap(members: BudgetMember[], canonicalMembers: BudgetMember[], userId: string, userEmail?: string | null) {
   const aliases = new Map<string, string>();
-  for (const member of members) {
-    const canonical = canonicalMembers.find((candidate) => representsSamePerson(candidate, member));
+  const normalizedMembers = members.map(normalizeMember);
+  const normalizedCanonicalMembers = canonicalMembers.map(normalizeMember);
+  const normalizedUserId = normalizeCloudId(userId);
+
+  for (const member of normalizedMembers) {
+    const canonical = normalizedCanonicalMembers.find((candidate) => representsSamePerson(candidate, member));
     if (canonical && canonical.id !== member.id) {
       aliases.set(member.id, canonical.id);
     }
@@ -481,19 +531,22 @@ function memberAliasMap(members: BudgetMember[], canonicalMembers: BudgetMember[
   }
 
   const normalizedUserEmail = normalizeEmail(userEmail);
-  const signedInCanonical = canonicalMembers.find((member) => {
-    if (member.id === userId || member.authUserId === userId) return true;
+  const signedInCanonical = normalizedCanonicalMembers.find((member) => {
+    if (member.id === normalizedUserId || member.authUserId === normalizedUserId) return true;
     return !!normalizedUserEmail && normalizeEmail(member.email) === normalizedUserEmail;
   });
-  if (signedInCanonical && signedInCanonical.id !== userId) {
-    aliases.set(userId, signedInCanonical.id);
+  if (signedInCanonical && signedInCanonical.id !== normalizedUserId) {
+    aliases.set(normalizedUserId, signedInCanonical.id);
   }
 
   return aliases;
 }
 
 function knownMemberIds(members: BudgetMember[], aliases: Map<string, string>) {
-  return new Set([...members.map((member) => member.id), ...aliases.values()]);
+  return new Set([
+    ...members.map((member) => normalizeCloudId(member.id)),
+    ...Array.from(aliases.values(), (id) => normalizeCloudId(id))
+  ]);
 }
 
 export function memberIdentityScopesByBudget(
@@ -502,9 +555,18 @@ export function memberIdentityScopesByBudget(
   userId: string,
   userEmail?: string | null
 ) {
-  return new Map(Array.from(new Set(members.map((member) => member.budgetId))).map((budgetId) => {
-    const scopedMembers = members.filter((member) => member.budgetId === budgetId);
-    const scopedCanonicalMembers = canonicalMembers.filter((member) => member.budgetId === budgetId);
+  const normalizedMembers = members.map(normalizeMember);
+  const normalizedCanonicalMembers = canonicalMembers.map(normalizeMember);
+  const budgetIds = Array.from(
+    new Set([
+      ...normalizedMembers.map((member) => member.budgetId),
+      ...normalizedCanonicalMembers.map((member) => member.budgetId)
+    ])
+  );
+
+  return new Map(budgetIds.map((budgetId) => {
+    const scopedMembers = normalizedMembers.filter((member) => member.budgetId === budgetId);
+    const scopedCanonicalMembers = normalizedCanonicalMembers.filter((member) => member.budgetId === budgetId);
     const aliases = memberAliasMap(scopedMembers, scopedCanonicalMembers, userId, userEmail);
     return [budgetId, { aliases, validMemberIds: knownMemberIds(scopedMembers, aliases) }] as const;
   }));
@@ -515,29 +577,49 @@ export function remapTransactionMembers(
   aliases: Map<string, string>,
   validMemberIds = new Set<string>()
 ): BudgetTransaction {
-  const resolvedCreatedByMemberId = aliases.get(transaction.createdByMemberId) ?? transaction.createdByMemberId;
-  const resolvedUserMemberId = aliases.get(transaction.userId) ?? transaction.userId;
+  const normalizedAliases = normalizeAliasMap(aliases);
+  const normalizedValidMemberIds = normalizeIdSet(validMemberIds);
+  const normalizedCreatedByMemberId = normalizeCloudId(transaction.createdByMemberId);
+  const normalizedUserId = normalizeCloudId(transaction.userId);
+  const resolvedCreatedByMemberId = normalizedAliases.get(normalizedCreatedByMemberId) ?? normalizedCreatedByMemberId;
+  const resolvedUserMemberId = normalizedAliases.get(normalizedUserId) ?? normalizedUserId;
   const createdByMemberId =
-    validMemberIds.size > 0 && !validMemberIds.has(resolvedCreatedByMemberId) && validMemberIds.has(resolvedUserMemberId)
+    normalizedValidMemberIds.size > 0 &&
+    !normalizedValidMemberIds.has(resolvedCreatedByMemberId) &&
+    normalizedValidMemberIds.has(resolvedUserMemberId)
       ? resolvedUserMemberId
       : resolvedCreatedByMemberId;
 
   return {
     ...transaction,
+    id: normalizeCloudId(transaction.id),
+    budgetId: normalizeCloudId(transaction.budgetId),
+    userId: normalizedUserId,
+    createdByUserId: normalizeOptionalCloudId(transaction.createdByUserId),
     createdByMemberId,
-    splits: transaction.splits.map((split) => ({
-      ...split,
-      memberId: aliases.get(split.memberId) ?? split.memberId
-    }))
+    splits: transaction.splits.map((split) => {
+      const normalizedSplitMemberId = normalizeCloudId(split.memberId);
+      return {
+        ...split,
+        id: normalizeCloudId(split.id),
+        memberId: normalizedAliases.get(normalizedSplitMemberId) ?? normalizedSplitMemberId
+      };
+    })
   };
 }
 
-function remapSettlementMembers(settlement: Settlement, aliases: Map<string, string>): Settlement {
-  if (aliases.size === 0) return settlement;
+export function remapSettlementMembers(settlement: Settlement, aliases: Map<string, string>): Settlement {
+  const normalizedAliases = normalizeAliasMap(aliases);
+  const normalizedFromMemberId = normalizeCloudId(settlement.fromMemberId);
+  const normalizedToMemberId = normalizeCloudId(settlement.toMemberId);
   return {
     ...settlement,
-    fromMemberId: aliases.get(settlement.fromMemberId) ?? settlement.fromMemberId,
-    toMemberId: aliases.get(settlement.toMemberId) ?? settlement.toMemberId
+    id: normalizeCloudId(settlement.id),
+    budgetId: normalizeCloudId(settlement.budgetId),
+    userId: normalizeCloudId(settlement.userId),
+    createdByUserId: normalizeOptionalCloudId(settlement.createdByUserId),
+    fromMemberId: normalizedAliases.get(normalizedFromMemberId) ?? normalizedFromMemberId,
+    toMemberId: normalizedAliases.get(normalizedToMemberId) ?? normalizedToMemberId
   };
 }
 
@@ -546,40 +628,89 @@ function mapSplits(
   exactSplits: TransactionRow["splits_minor_units"],
   currencyCode?: string
 ): TransactionSplit[] {
-  const exactById = new Map((exactSplits ?? []).map((split) => [split.id, split]));
-  const mapped = (splits ?? []).map((split) => {
-    const exact = exactById.get(split.id);
+  const normalizedExactSplits = (exactSplits ?? []).map((split) => ({
+    id: normalizeCloudId(split.id),
+    memberId: normalizeCloudId(split.member_id ?? split.memberId ?? ""),
+    amount_minor_units: split.amount_minor_units,
+    currency_code: split.currency_code
+  }));
+  const exactById = new Map<string, (typeof normalizedExactSplits)[number]>();
+  for (const exact of normalizedExactSplits) {
+    if (!exactById.has(exact.id)) {
+      exactById.set(exact.id, exact);
+    }
+  }
+
+  const normalizedLegacySplits = (splits ?? []).map((split) => ({
+    id: normalizeCloudId(split.id),
+    memberId: normalizeCloudId(split.member_id ?? split.memberId ?? ""),
+    amount: split.amount
+  }));
+  const matchedExactIdsById = new Set(
+    normalizedLegacySplits.filter((split) => exactById.has(split.id)).map((split) => split.id)
+  );
+  const unmatchedExactByMemberId = new Map<string, (typeof normalizedExactSplits)[number]>();
+  for (const exact of normalizedExactSplits) {
+    if (!matchedExactIdsById.has(exact.id) && exact.memberId && !unmatchedExactByMemberId.has(exact.memberId)) {
+      unmatchedExactByMemberId.set(exact.memberId, exact);
+    }
+  }
+
+  const seenSplitIds = new Set<string>();
+  const consumedExactIds = new Set<string>();
+  const mapped: TransactionSplit[] = [];
+
+  for (const split of normalizedLegacySplits) {
+    if (seenSplitIds.has(split.id)) {
+      continue;
+    }
+    seenSplitIds.add(split.id);
+
+    const exactBySplitId = exactById.get(split.id);
+    const fallbackExact = !exactBySplitId && split.memberId ? unmatchedExactByMemberId.get(split.memberId) : undefined;
+    const exact = exactBySplitId ?? (fallbackExact && !consumedExactIds.has(fallbackExact.id) ? fallbackExact : undefined);
+    if (exact) {
+      consumedExactIds.add(exact.id);
+    }
+
     const parsedAmountMinor = exact == null ? undefined : Number(exact.amount_minor_units);
     const amountMinor = parsedAmountMinor !== undefined && Number.isSafeInteger(parsedAmountMinor) ? parsedAmountMinor : undefined;
-    const splitCurrencyCode = exact?.currency_code ?? currencyCode;
+    const splitCurrencyCode = (exact?.currency_code ?? currencyCode)?.trim().toUpperCase() || undefined;
     const legacyAmount = Number(split.amount);
     const exactFields = amountMinor !== undefined && amountMinor > 0 ? { amountMinorUnits: amountMinor } : {};
     const exactAmount = amountMinor !== undefined && amountMinor > 0 && splitCurrencyCode
       ? amountFromMinorUnits(amountMinor, splitCurrencyCode)
       : undefined;
-    return {
+
+    mapped.push({
       id: split.id,
-      memberId: split.member_id ?? split.memberId ?? "",
+      memberId: split.memberId || exact?.memberId || "",
       amount: exactAmount ?? legacyAmount,
       ...exactFields,
       ...(splitCurrencyCode ? { currencyCode: splitCurrencyCode } : {})
-    };
-  });
-  const mappedIds = new Set(mapped.map((split) => split.id));
-  const exactOnly = (exactSplits ?? [])
-    .filter((split) => !mappedIds.has(split.id))
-    .map((split) => {
-      const memberId = split.member_id ?? split.memberId ?? "";
-      const amountMinor = Number(split.amount_minor_units);
-      const splitCurrencyCode = split.currency_code ?? currencyCode;
-      return {
-        id: split.id,
-        memberId,
-        amount: splitCurrencyCode ? amountFromMinorUnits(amountMinor, splitCurrencyCode) : 0,
-        ...(Number.isSafeInteger(amountMinor) && amountMinor > 0 ? { amountMinorUnits: amountMinor } : {}),
-        ...(splitCurrencyCode ? { currencyCode: splitCurrencyCode } : {})
-      };
     });
+  }
+
+  const exactOnly: TransactionSplit[] = [];
+  for (const exact of normalizedExactSplits) {
+    if (consumedExactIds.has(exact.id) || seenSplitIds.has(exact.id)) {
+      continue;
+    }
+    seenSplitIds.add(exact.id);
+
+    const amountMinor = Number(exact.amount_minor_units);
+    const splitCurrencyCode = (exact.currency_code ?? currencyCode)?.trim().toUpperCase() || undefined;
+    exactOnly.push({
+      id: exact.id,
+      memberId: exact.memberId,
+      amount: Number.isSafeInteger(amountMinor) && amountMinor > 0 && splitCurrencyCode
+        ? amountFromMinorUnits(amountMinor, splitCurrencyCode)
+        : 0,
+      ...(Number.isSafeInteger(amountMinor) && amountMinor > 0 ? { amountMinorUnits: amountMinor } : {}),
+      ...(splitCurrencyCode ? { currencyCode: splitCurrencyCode } : {})
+    });
+  }
+
   return [...mapped, ...exactOnly].filter((split) => split.memberId && split.amount > 0);
 }
 
@@ -591,10 +722,10 @@ export function mapTransaction(row: TransactionRow): BudgetTransaction {
     ? amountFromMinorUnits(parsedAmountMinorUnits, currencyCode)
     : undefined;
   return {
-    id: row.id,
-    budgetId: row.budget_id,
-    userId: row.user_id,
-    createdByUserId: row.created_by_user_id ?? undefined,
+    id: normalizeCloudId(row.id),
+    budgetId: normalizeCloudId(row.budget_id),
+    userId: normalizeCloudId(row.user_id),
+    createdByUserId: normalizeOptionalCloudId(row.created_by_user_id),
     title: row.title,
     amount: exactAmount ?? Number(row.amount),
     amountMinorUnits: exactAmount === undefined ? undefined : parsedAmountMinorUnits,
@@ -602,7 +733,7 @@ export function mapTransaction(row: TransactionRow): BudgetTransaction {
     type: row.type,
     category: row.category,
     paymentMethod: row.payment_method ?? undefined,
-    createdByMemberId: row.created_by_member_id,
+    createdByMemberId: normalizeCloudId(row.created_by_member_id),
     date: occurredOnDate ?? row.date,
     createdAt: row.created_at,
     recurrenceRule: row.recurrence_rule ?? undefined,
@@ -611,7 +742,7 @@ export function mapTransaction(row: TransactionRow): BudgetTransaction {
   };
 }
 
-function mapSettlement(row: SettlementRow): Settlement {
+export function mapSettlement(row: SettlementRow): Settlement {
   const occurredOnDate = row.occurred_on ? localNoonISOString(row.occurred_on) : undefined;
   const currencyCode = row.currency_code?.trim().toUpperCase() || undefined;
   const parsedAmountMinorUnits = row.amount_minor_units == null ? undefined : Number(row.amount_minor_units);
@@ -619,12 +750,12 @@ function mapSettlement(row: SettlementRow): Settlement {
     ? amountFromMinorUnits(parsedAmountMinorUnits, currencyCode)
     : undefined;
   return {
-    id: row.id,
-    budgetId: row.budget_id,
-    userId: row.user_id,
-    createdByUserId: row.created_by_user_id ?? undefined,
-    fromMemberId: row.from_member_id,
-    toMemberId: row.to_member_id,
+    id: normalizeCloudId(row.id),
+    budgetId: normalizeCloudId(row.budget_id),
+    userId: normalizeCloudId(row.user_id),
+    createdByUserId: normalizeOptionalCloudId(row.created_by_user_id),
+    fromMemberId: normalizeCloudId(row.from_member_id),
+    toMemberId: normalizeCloudId(row.to_member_id),
     amount: exactAmount ?? Number(row.amount),
     amountMinorUnits: exactAmount === undefined ? undefined : parsedAmountMinorUnits,
     currencyCode,
@@ -635,9 +766,9 @@ function mapSettlement(row: SettlementRow): Settlement {
 
 function mapInvite(row: InviteRow): BudgetInvite {
   return {
-    id: row.id,
-    budgetId: row.budget_id,
-    invitedByUserId: row.invited_by_user_id,
+    id: normalizeCloudId(row.id),
+    budgetId: normalizeCloudId(row.budget_id),
+    invitedByUserId: normalizeCloudId(row.invited_by_user_id),
     displayName: row.display_name,
     email: row.email,
     status: row.status,
@@ -706,23 +837,24 @@ export async function signOut() {
 }
 
 export async function ensurePersonalBudget(user: User) {
-  const existingEnsure = ensuredPersonalBudgets.get(user.id);
+  const userId = normalizeCloudId(user.id);
+  const existingEnsure = ensuredPersonalBudgets.get(userId);
   if (existingEnsure) {
     return existingEnsure;
   }
 
   const ensure = performEnsurePersonalBudget(user).catch((error) => {
-    ensuredPersonalBudgets.delete(user.id);
+    ensuredPersonalBudgets.delete(userId);
     throw error;
   });
-  ensuredPersonalBudgets.set(user.id, ensure);
+  ensuredPersonalBudgets.set(userId, ensure);
   return ensure;
 }
 
 async function performEnsurePersonalBudget(user: User) {
   const client = requireSupabase();
   const now = swiftISODate();
-  const userId = user.id;
+  const userId = normalizeCloudId(user.id);
   const email = normalizeEmail(user.email);
 
   const budget: BudgetRow = {
@@ -770,7 +902,11 @@ async function performEnsurePersonalBudget(user: User) {
 
   const hasProfile = (existingMembers ?? []).some((member) => {
     const row = member as { id: string; auth_user_id: string | null; email: string | null };
-    return row.id === userId || row.auth_user_id === userId || normalizeEmail(row.email) === email;
+    return (
+      normalizeCloudId(row.id) === userId ||
+      normalizeOptionalCloudId(row.auth_user_id) === userId ||
+      normalizeEmail(row.email) === email
+    );
   });
 
   if (!hasProfile) {
@@ -820,33 +956,38 @@ export function selectCloudBudgetId(
   preferredBudgetId?: string,
   savedBudgetId?: string
 ): string {
-  const sharedBudgetIds = budgetIds.filter((budgetId) => budgetId !== userId);
-  const requestedBudgetId = preferredBudgetId && preferredBudgetId !== userId
-    ? preferredBudgetId
-    : savedBudgetId;
+  const normalizedUserId = normalizeCloudId(userId);
+  const normalizedBudgetIds = budgetIds.map(normalizeCloudId);
+  const normalizedPreferredBudgetId = normalizeOptionalCloudId(preferredBudgetId);
+  const normalizedSavedBudgetId = normalizeOptionalCloudId(savedBudgetId);
+  const sharedBudgetIds = normalizedBudgetIds.filter((budgetId) => budgetId !== normalizedUserId);
+  const requestedBudgetId = normalizedPreferredBudgetId && normalizedPreferredBudgetId !== normalizedUserId
+    ? normalizedPreferredBudgetId
+    : normalizedSavedBudgetId;
 
-  return requestedBudgetId && budgetIds.includes(requestedBudgetId)
+  return requestedBudgetId && normalizedBudgetIds.includes(requestedBudgetId)
     ? requestedBudgetId
     : sharedBudgetIds.length === 1
       ? sharedBudgetIds[0]
-      : budgetIds.includes(userId)
-        ? userId
-        : budgetIds[0] ?? userId;
+      : normalizedBudgetIds.includes(normalizedUserId)
+        ? normalizedUserId
+        : normalizedBudgetIds[0] ?? normalizedUserId;
 }
 
 export async function fetchCloudState(user: User, preferredBudgetId?: string): Promise<AppState> {
   const client = requireSupabase();
+  const userId = normalizeCloudId(user.id);
   await ensurePersonalBudget(user);
 
   const { data: membershipData, error: membershipError } = await client
     .from("budget_memberships")
     .select()
-    .eq("user_id", user.id)
+    .eq("user_id", userId)
     .eq("status", "active");
   if (membershipError) throw membershipError;
 
   const memberships = (membershipData ?? []) as MembershipRow[];
-  const budgetIds = Array.from(new Set([user.id, ...memberships.map((membership) => membership.budget_id)]));
+  const budgetIds = Array.from(new Set([userId, ...memberships.map((membership) => normalizeCloudId(membership.budget_id))]));
 
   const [budgetsResult, settingsResult, membersResult, membershipsResult, transactionRows, settlementRows] = await Promise.all([
     client.from("budgets").select().in("id", budgetIds),
@@ -873,11 +1014,14 @@ export async function fetchCloudState(user: User, preferredBudgetId?: string): P
   if (membershipsResult.error) throw membershipsResult.error;
   // Paged financial reads throw from fetchCloudPages when any page fails.
 
-  const budgetsById = new Map(((budgetsResult.data ?? []) as BudgetRow[]).map((row) => [row.id, mapBudget(row)]));
-  if (!budgetsById.has(user.id)) {
-    budgetsById.set(user.id, {
-      id: user.id,
-      ownerUserId: user.id,
+  const budgetsById = new Map(((budgetsResult.data ?? []) as BudgetRow[]).map((row) => {
+    const budget = mapBudget(row);
+    return [budget.id, budget] as const;
+  }));
+  if (!budgetsById.has(userId)) {
+    budgetsById.set(userId, {
+      id: userId,
+      ownerUserId: userId,
       name: "My Budget",
       createdAt: swiftISODate(),
       updatedAt: swiftISODate()
@@ -885,7 +1029,10 @@ export async function fetchCloudState(user: User, preferredBudgetId?: string): P
   }
 
   const settingsRows = (settingsResult.data ?? []) as SettingsRow[];
-  const settingsByBudgetId = Object.fromEntries(settingsRows.map((row) => [row.budget_id, mapSettings(row)]));
+  const settingsByBudgetId = Object.fromEntries(settingsRows.map((row) => {
+    const settings = mapSettings(row);
+    return [settings.budgetId, settings] as const;
+  }));
   for (const budgetId of budgetIds) {
     if (!settingsByBudgetId[budgetId]) {
       settingsByBudgetId[budgetId] = defaultBudgetSettings(budgetId);
@@ -893,21 +1040,23 @@ export async function fetchCloudState(user: User, preferredBudgetId?: string): P
   }
 
   const budgets = [...budgetsById.values()].sort((left, right) => {
-    if (left.id === user.id) return -1;
-    if (right.id === user.id) return 1;
+    if (left.id === userId) return -1;
+    if (right.id === userId) return 1;
     return left.name.localeCompare(right.name);
   });
 
   const savedBudgetId = typeof window === "undefined"
     ? undefined
-    : window.localStorage.getItem(cloudSelectedBudgetStorageKey(user.id)) ?? undefined;
-  const currentBudgetId = selectCloudBudgetId(user.id, budgetIds, preferredBudgetId, savedBudgetId);
+    : window.localStorage.getItem(cloudSelectedBudgetStorageKey(userId)) ??
+      window.localStorage.getItem(cloudSelectedBudgetStorageKey(user.id)) ??
+      undefined;
+  const currentBudgetId = selectCloudBudgetId(userId, budgetIds, preferredBudgetId, savedBudgetId);
 
   const cloudMembers = ((membersResult.data ?? []) as MemberRow[]).map(mapMember);
   const allMemberships = (membershipsResult.data ?? []) as MembershipRow[];
   const membersWithRoles = applyMembershipRoles(cloudMembers, allMemberships);
   const normalizedMembers = deduplicateMembersForBudget(membersWithRoles);
-  const memberScopes = memberIdentityScopesByBudget(membersWithRoles, normalizedMembers, user.id, user.email);
+  const memberScopes = memberIdentityScopesByBudget(membersWithRoles, normalizedMembers, userId, user.email);
 
   const transactions = uniqueTransactions(
     transactionRows
@@ -923,7 +1072,7 @@ export async function fetchCloudState(user: User, preferredBudgetId?: string): P
   return {
     budgets,
     currentBudgetId,
-    currentUserId: user.id,
+    currentUserId: userId,
     members: normalizedMembers,
     transactions,
     settlements: settlementRows.map(mapSettlement).map((settlement) => {
@@ -942,21 +1091,23 @@ export async function upsertCloudSettings(settings: BudgetSettings, userId: stri
 
 export async function upsertCloudMember(member: BudgetMember, userId: string) {
   const client = requireSupabase();
+  const normalizedMember = normalizeMember(member);
+  const normalizedUserId = normalizeCloudId(userId);
   const { data: existingData, error: fetchError } = await client
     .from("budget_members")
     .select()
-    .eq("budget_id", member.budgetId);
+    .eq("budget_id", normalizedMember.budgetId);
   if (fetchError) throw fetchError;
 
   const existingMembers = ((existingData ?? []) as MemberRow[]).map(mapMember);
-  const canonicalMembers = deduplicateMembersForBudget([...existingMembers, member]);
-  const aliases = memberAliasMap([...existingMembers, member], canonicalMembers, userId);
-  const canonicalId = aliases.get(member.id);
-  if (canonicalId && canonicalId !== member.id) {
+  const canonicalMembers = deduplicateMembersForBudget([...existingMembers, normalizedMember]);
+  const aliases = memberAliasMap([...existingMembers, normalizedMember], canonicalMembers, normalizedUserId);
+  const canonicalId = aliases.get(normalizedMember.id);
+  if (canonicalId && canonicalId !== normalizedMember.id) {
     return;
   }
 
-  const { error } = await client.from("budget_members").upsert(memberRow(member, userId), { onConflict: "id" });
+  const { error } = await client.from("budget_members").upsert(memberRow(normalizedMember, normalizedUserId), { onConflict: "id" });
   if (error) throw error;
 }
 

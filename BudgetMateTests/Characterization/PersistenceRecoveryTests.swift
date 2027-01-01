@@ -66,7 +66,7 @@ final class PersistenceRecoveryTests: XCTestCase {
         try fileManager.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
         let sourceStoreURL = sourceDirectory.appendingPathComponent("BudgetMate.store")
-        try LegacyUnversionedStoreFixture.create(at: sourceStoreURL)
+        try makeStableLegacyFixture(at: sourceStoreURL)
 
         let service = makeService()
         let legacyDescriptor = PersistenceStoreDescriptor(
@@ -133,7 +133,7 @@ final class PersistenceRecoveryTests: XCTestCase {
         try fileManager.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
         let sourceStoreURL = sourceDirectory.appendingPathComponent("BudgetMate.store")
-        try LegacyUnversionedStoreFixture.create(at: sourceStoreURL)
+        try makeStableLegacyFixture(at: sourceStoreURL)
         try installLegacyPhysicalMetadata(at: sourceStoreURL, pending: false)
         let sourceBefore = try artifactBytes(for: sourceStoreURL)
 
@@ -191,7 +191,7 @@ final class PersistenceRecoveryTests: XCTestCase {
         try fileManager.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
         let sourceStoreURL = sourceDirectory.appendingPathComponent("BudgetMate.store")
-        try LegacyUnversionedStoreFixture.create(at: sourceStoreURL)
+        try makeStableLegacyFixture(at: sourceStoreURL)
         try installLegacyPhysicalMetadata(at: sourceStoreURL, pending: true)
 
         let service = makeService()
@@ -230,7 +230,7 @@ final class PersistenceRecoveryTests: XCTestCase {
         try fileManager.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
         let sourceStoreURL = sourceDirectory.appendingPathComponent("BudgetMate.store")
-        try LegacyUnversionedStoreFixture.create(at: sourceStoreURL)
+        try makeStableLegacyFixture(at: sourceStoreURL)
         try installLegacyPhysicalMetadata(at: sourceStoreURL, pending: true)
         try executeSQL(
             "UPDATE \"ZTRANSACTION\" SET \"ZCLOUDROWVERSION\" = 0, \"ZNEEDSSYNC\" = 1 "
@@ -314,7 +314,7 @@ final class PersistenceRecoveryTests: XCTestCase {
             )
             try fileManager.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
             let sourceStoreURL = sourceDirectory.appendingPathComponent("BudgetMate.store")
-            try LegacyUnversionedStoreFixture.create(at: sourceStoreURL)
+            try makeStableLegacyFixture(at: sourceStoreURL)
             try installLegacyPhysicalMetadata(at: sourceStoreURL, pending: true)
             if invalidCase == "clean-row" {
                 try executeSQL(
@@ -804,6 +804,392 @@ final class PersistenceRecoveryTests: XCTestCase {
         XCTAssertFalse(coordinator.isWorking)
     }
 
+    func testUnreadableStorePublishesLabeledSupportOnlyArchive() throws {
+        let storeURL = try makeSyntheticStore(named: "unreadable", bytes: invalidStoreBytes)
+        let coordinator = makeFailedCoordinator(for: storeURL)
+        guard case .failed(let context) = coordinator.state else {
+            return XCTFail("Injected opening failure should be represented as failed state")
+        }
+        XCTAssertEqual(context.reason, .injectedForTesting)
+
+        coordinator.createSupportArchive()
+
+        let archiveURL = try XCTUnwrap(
+            coordinator.latestArchiveURL,
+            coordinator.feedbackMessage ?? "no feedback"
+        )
+        XCTAssertNil(coordinator.verifiedArchiveURL)
+        XCTAssertFalse(coordinator.isWorking)
+        XCTAssertEqual(coordinator.feedbackMessage?.hasPrefix("Support-only archive created."), true)
+        XCTAssertTrue(archiveURL.lastPathComponent.hasPrefix("BudgetMate-SupportOnly-"))
+
+        let manifest = try readManifest(at: archiveURL)
+        XCTAssertEqual(manifest.sourceOpenStatus, "unverified")
+        XCTAssertNil(manifest.snapshot)
+        XCTAssertNil(manifest.legacyMetadataStatus)
+        XCTAssertEqual(manifest.sanitizedDiagnostics.operation, "create-support-only-archive")
+        XCTAssertTrue(manifest.sanitizedDiagnostics.message.hasPrefix("Support only."))
+        XCTAssertEqual(manifest.files.count, 1)
+        let primary = try XCTUnwrap(manifest.files.first)
+        XCTAssertEqual(primary.kind, "primary")
+        XCTAssertEqual(primary.byteSize, 4096)
+        XCTAssertEqual(primary.sha256, try sha256(at: storeURL))
+        XCTAssertEqual(
+            try Data(contentsOf: archiveURL.appendingPathComponent(primary.relativePath)),
+            invalidStoreBytes
+        )
+
+        XCTAssertEqual(try Data(contentsOf: storeURL), invalidStoreBytes)
+        XCTAssertEqual(try directoryNames(besides: storeURL), ["BudgetMate.store"])
+        XCTAssertEqual(publishedArchiveNames(), [archiveURL.lastPathComponent])
+    }
+
+    func testSupportOnlyArchiveNeverAuthorizesRestoreOrResetAndStaysImmutable() throws {
+        let storeURL = try makeSyntheticStore(named: "support-only", bytes: invalidStoreBytes)
+        let descriptor = PersistenceController.descriptor(storeURL: storeURL)
+        let service = makeService()
+        let coordinator = makeFailedCoordinator(for: storeURL)
+        coordinator.createSupportArchive()
+        let archiveURL = try XCTUnwrap(
+            coordinator.latestArchiveURL,
+            coordinator.feedbackMessage ?? "no feedback"
+        )
+        let before = try artifactBytes(for: storeURL)
+        let manifest = try readManifest(at: archiveURL)
+        let sealed = try archiveChecksums(at: archiveURL, manifest: manifest)
+
+        for _ in 1...3 {
+            assertRecoveryError(.archiveNotVerified) {
+                try service.verifyArchive(at: archiveURL)
+            }
+        }
+        assertRecoveryError(.archiveNotVerified) {
+            try service.restoreArchive(at: archiveURL, to: descriptor)
+        }
+        assertRecoveryError(.archiveNotVerified) {
+            try service.resetLocalCache(for: descriptor, requiringVerifiedArchive: archiveURL)
+        }
+
+        coordinator.restoreArchive(at: archiveURL)
+        XCTAssertNotNil(coordinator.failureContext)
+        XCTAssertEqual(
+            coordinator.feedbackMessage,
+            PersistenceRecoveryError.archiveNotVerified.errorDescription
+        )
+        coordinator.resetLocalCache()
+        XCTAssertNotNil(coordinator.failureContext)
+        XCTAssertNil(coordinator.verifiedArchiveURL)
+        XCTAssertFalse(coordinator.isWorking)
+        XCTAssertEqual(try artifactBytes(for: storeURL), before)
+        XCTAssertEqual(try archiveChecksums(at: archiveURL, manifest: manifest), sealed)
+    }
+
+    func testOnlySQLiteCorruptionVerdictsClassifyStoreAsUnreadable() throws {
+        let service = makeService()
+        // A readable header over an invalid root page is SQLITE_CORRUPT. An
+        // unsupported schema format is a plain SQLITE_ERROR and stays ambiguous.
+        let cases: [(name: String, bytes: Data, expected: PersistenceRecoveryError)] = [
+            ("not-a-database", invalidStoreBytes, .storeUnreadable),
+            ("corrupt-root-page", sqliteHeaderPage(fileFormat: 4, rootPageType: 0xFF), .storeUnreadable),
+            ("unsupported-format", sqliteHeaderPage(fileFormat: 99, rootPageType: 0x0D), .legacyMetadataMismatch)
+        ]
+        for item in cases {
+            let storeURL = try makeSyntheticStore(named: item.name, bytes: item.bytes)
+            let descriptor = PersistenceController.descriptor(storeURL: storeURL)
+            let archivesBefore = publishedArchiveNames()
+            assertRecoveryError(item.expected) {
+                try service.legacyMetadataReviewToken(for: descriptor)
+            }
+            assertRecoveryError(item.expected) {
+                try service.createSchema3RecoveryArchive(for: descriptor)
+            }
+            XCTAssertEqual(publishedArchiveNames(), archivesBefore, item.name)
+
+            let coordinator = makeFailedCoordinator(for: storeURL)
+            coordinator.createSupportArchive()
+            XCTAssertNil(coordinator.verifiedArchiveURL, item.name)
+            if item.expected == .storeUnreadable {
+                XCTAssertNotNil(coordinator.latestArchiveURL, item.name)
+            } else {
+                XCTAssertNil(coordinator.latestArchiveURL, item.name)
+                XCTAssertEqual(coordinator.feedbackMessage, item.expected.errorDescription)
+                XCTAssertEqual(publishedArchiveNames(), archivesBefore, item.name)
+            }
+            XCTAssertEqual(try Data(contentsOf: storeURL), item.bytes, item.name)
+            XCTAssertEqual(try directoryNames(besides: storeURL), ["BudgetMate.store"], item.name)
+        }
+    }
+
+    func testContradictoryLegacyMetadataFailsClosedWithoutPublishingArchive() throws {
+        let contradictions = [
+            "missing-sync-flag": "UPDATE \"ZTRANSACTION\" SET \"ZNEEDSSYNC\" = NULL;",
+            "duplicate-ids": "UPDATE \"ZTRANSACTION\" SET \"ZID\" = "
+                + "(SELECT \"ZID\" FROM \"ZTRANSACTION\" ORDER BY \"Z_PK\" LIMIT 1);"
+        ]
+        for (name, sql) in contradictions {
+            let storeURL = try makeLegacyStore(named: "contradictory-" + name, pending: false)
+            try executeSQL(sql, at: storeURL)
+            let before = try artifactBytes(for: storeURL)
+            let coordinator = makeFailedCoordinator(for: storeURL)
+
+            coordinator.createSupportArchive()
+
+            XCTAssertNil(coordinator.latestArchiveURL, name)
+            XCTAssertNil(coordinator.verifiedArchiveURL, name)
+            XCTAssertEqual(
+                coordinator.feedbackMessage,
+                PersistenceRecoveryError.legacyMetadataMismatch.errorDescription,
+                name
+            )
+            XCTAssertEqual(publishedArchiveNames(), [], name)
+            XCTAssertEqual(try artifactBytes(for: storeURL), before, name)
+        }
+    }
+
+    func testPendingReviewArchiveStaysBlockedAcrossRepeatedVerification() throws {
+        let storeURL = try makeLegacyStore(named: "coordinator-pending", pending: true)
+        let descriptor = PersistenceController.descriptor(storeURL: storeURL)
+        let service = makeService()
+        let before = try artifactBytes(for: storeURL)
+        let coordinator = makeFailedCoordinator(for: storeURL)
+        coordinator.createSupportArchive()
+        let archiveURL = try XCTUnwrap(
+            coordinator.latestArchiveURL,
+            coordinator.feedbackMessage ?? "no feedback"
+        )
+        let manifest = try readManifest(at: archiveURL)
+        let sealed = try archiveChecksums(at: archiveURL, manifest: manifest)
+        XCTAssertNil(coordinator.verifiedArchiveURL)
+        XCTAssertEqual(
+            coordinator.feedbackMessage,
+            "Support archive verified. Restore is blocked until legacy sync metadata is reviewed."
+        )
+
+        for _ in 1...3 {
+            let verification = try service.verifyArchive(at: archiveURL)
+            XCTAssertEqual(verification.manifest.legacyMetadataStatus?.requiresManualReview, true)
+            XCTAssertEqual(try artifactBytes(for: storeURL), before)
+            XCTAssertEqual(try archiveChecksums(at: archiveURL, manifest: manifest), sealed)
+        }
+        XCTAssertThrowsError(
+            try service.resetLocalCache(for: descriptor, requiringVerifiedArchive: archiveURL)
+        ) { error in
+            XCTAssertEqual(error as? PersistenceRecoveryError, .legacyMetadataReviewRequired)
+        }
+        coordinator.restoreArchive(at: archiveURL)
+        XCTAssertNotNil(coordinator.failureContext)
+        XCTAssertEqual(
+            coordinator.feedbackMessage,
+            PersistenceRecoveryError.legacyMetadataReviewRequired.errorDescription
+        )
+        XCTAssertEqual(try artifactBytes(for: storeURL), before)
+        XCTAssertEqual(try archiveChecksums(at: archiveURL, manifest: manifest), sealed)
+    }
+
+    func testVerifiedLegacyRecoveryRestoresThroughCoordinatorAfterRepeatedVerification() throws {
+        let storeURL = try makeLegacyStore(named: "coordinator-verified", pending: false)
+        let service = makeService()
+        let before = try artifactBytes(for: storeURL)
+        let gate = OpenGate()
+        let coordinator = makeFailedCoordinator(for: storeURL, gate: gate)
+        coordinator.createSupportArchive()
+        let archiveURL = try XCTUnwrap(
+            coordinator.verifiedArchiveURL,
+            coordinator.feedbackMessage ?? "no feedback"
+        )
+        let manifest = try readManifest(at: archiveURL)
+        let sealed = try archiveChecksums(at: archiveURL, manifest: manifest)
+        XCTAssertEqual(coordinator.latestArchiveURL, archiveURL)
+        XCTAssertEqual(coordinator.feedbackMessage, "Support archive created and verified.")
+
+        for _ in 1...3 {
+            let verification = try service.verifyArchive(at: archiveURL)
+            XCTAssertEqual(verification.snapshot.transactionCount, 2)
+            XCTAssertEqual(verification.snapshot.splitCount, 3)
+            XCTAssertEqual(verification.snapshot.settlementCount, 1)
+            XCTAssertEqual(try artifactBytes(for: storeURL), before)
+            XCTAssertEqual(try archiveChecksums(at: archiveURL, manifest: manifest), sealed)
+        }
+
+        gate.allowsOpen = true
+        coordinator.restoreArchive(at: archiveURL)
+        XCTAssertEqual(coordinator.feedbackMessage, "Local data restored successfully.")
+        XCTAssertNil(coordinator.verifiedArchiveURL)
+        let context = try XCTUnwrap(coordinator.readySession).container.mainContext
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Transaction>()).map(\.rowVersion), [17, 17])
+        XCTAssertEqual(try context.fetch(FetchDescriptor<TransactionSplit>()).count, 3)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Settlement>()).map(\.rowVersion), [19])
+        XCTAssertEqual(try archiveChecksums(at: archiveURL, manifest: manifest), sealed)
+    }
+
+    func testStaleVerifiedArchiveCannotAuthorizeReset() throws {
+        let missingArchive = testRoot.appendingPathComponent("missing.budgetmatearchive")
+        let changeVersion = "UPDATE \"ZTRANSACTION\" SET \"ZCLOUDROWVERSION\" = 18;"
+        let clearSyncFlag = "UPDATE \"ZTRANSACTION\" SET \"ZNEEDSSYNC\" = NULL;"
+        let cases: [(
+            name: String,
+            change: (URL) throws -> Void,
+            action: (PersistenceStartupCoordinator) -> Void
+        )] = [
+            ("unreadable", { try self.replaceStore(at: $0, with: self.invalidStoreBytes) }, { $0.createSupportArchive() }),
+            ("contradictory", { try self.executeSQL(clearSyncFlag, at: $0) }, { $0.createSupportArchive() }),
+            ("failed-retry", { _ in }, { $0.retry() }),
+            ("rejected-restore", { _ in }, { $0.restoreArchive(at: missingArchive) }),
+            ("rejected-reset", { try self.executeSQL(changeVersion, at: $0) }, { $0.resetLocalCache() })
+        ]
+        for item in cases {
+            let storeURL = try makeLegacyStore(named: "stale-" + item.name, pending: false)
+            let coordinator = makeFailedCoordinator(for: storeURL)
+            coordinator.createSupportArchive()
+            XCTAssertNotNil(
+                coordinator.verifiedArchiveURL,
+                item.name + ": " + (coordinator.feedbackMessage ?? "no feedback")
+            )
+            try item.change(storeURL)
+            let before = try artifactBytes(for: storeURL)
+
+            item.action(coordinator)
+
+            XCTAssertNil(coordinator.verifiedArchiveURL, item.name)
+            XCTAssertNotNil(coordinator.failureContext, item.name)
+            if item.name == "rejected-reset" {
+                XCTAssertEqual(
+                    coordinator.feedbackMessage,
+                    PersistenceRecoveryError.archiveNotCurrent.errorDescription
+                )
+            }
+            coordinator.resetLocalCache()
+            XCTAssertNotNil(coordinator.failureContext, item.name)
+            XCTAssertEqual(try artifactBytes(for: storeURL), before, item.name)
+        }
+    }
+
+    private func assertRecoveryError<T>(
+        _ expected: PersistenceRecoveryError,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ operation: () throws -> T
+    ) {
+        XCTAssertThrowsError(try operation(), file: file, line: line) { error in
+            XCTAssertEqual(
+                error as? PersistenceRecoveryError,
+                expected,
+                String(reflecting: error),
+                file: file,
+                line: line
+            )
+        }
+    }
+
+    private func makeFailedCoordinator(
+        for storeURL: URL,
+        gate: OpenGate? = nil
+    ) -> PersistenceStartupCoordinator {
+        let descriptor = PersistenceController.descriptor(storeURL: storeURL)
+        return PersistenceStartupCoordinator(
+            factory: ClosurePersistenceContainerFactory {
+                guard gate?.allowsOpen == true else {
+                    throw PersistenceOpenFailure(
+                        descriptor: descriptor,
+                        reason: .injectedForTesting
+                    )
+                }
+                return try PersistenceController(storeURL: storeURL).session
+            },
+            recoveryService: makeService()
+        )
+    }
+
+    private var invalidStoreBytes: Data {
+        Data(repeating: 0xA5, count: 4096)
+    }
+
+    /// One 4 KB page with a valid rollback-journal SQLite header.
+    private func sqliteHeaderPage(fileFormat: UInt8, rootPageType: UInt8) -> Data {
+        var page = [UInt8](repeating: 0, count: 4096)
+        page.replaceSubrange(0..<16, with: Array("SQLite format 3\0".utf8))
+        page[16] = 0x10 // Page size 4096, big endian.
+        page[18] = 1
+        page[19] = 1
+        page[21] = 64
+        page[22] = 32
+        page[23] = 32
+        page[47] = fileFormat
+        page[100] = rootPageType
+        page[105] = 0x10 // Empty cell area starts at the end of the page.
+        return Data(page)
+    }
+
+    private func makeSyntheticStore(named name: String, bytes: Data) throws -> URL {
+        let directory = testRoot.appendingPathComponent(name, isDirectory: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let storeURL = directory.appendingPathComponent("BudgetMate.store")
+        try bytes.write(to: storeURL)
+        return storeURL
+    }
+
+    // SwiftData can finish checkpointing a fixture after the creating
+    // container leaves scope. Take a consistent SQLite snapshot into a new
+    // path so no delayed writer can change the source under the assertions.
+    private func makeStableLegacyFixture(at target: URL) throws {
+        let seed = testRoot.appendingPathComponent(UUID().uuidString + ".store")
+        try LegacyUnversionedStoreFixture.create(at: seed)
+        var readConnection: OpaquePointer?
+        var writeConnection: OpaquePointer?
+        defer {
+            sqlite3_close(readConnection)
+            sqlite3_close(writeConnection)
+        }
+        guard sqlite3_open_v2(seed.path, &readConnection, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+              sqlite3_open(target.path, &writeConnection) == SQLITE_OK,
+              let backup = sqlite3_backup_init(writeConnection, "main", readConnection, "main") else {
+            throw PersistenceRecoveryError.fileSystemFailure
+        }
+        let step = sqlite3_backup_step(backup, -1)
+        let finish = sqlite3_backup_finish(backup)
+        guard step == SQLITE_DONE, finish == SQLITE_OK else {
+            throw PersistenceRecoveryError.fileSystemFailure
+        }
+    }
+
+    private func makeLegacyStore(named name: String, pending: Bool) throws -> URL {
+        let directory = testRoot.appendingPathComponent(name, isDirectory: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let storeURL = directory.appendingPathComponent("BudgetMate.store")
+        try makeStableLegacyFixture(at: storeURL)
+        try installLegacyPhysicalMetadata(at: storeURL, pending: pending)
+        return storeURL
+    }
+
+    private func replaceStore(at storeURL: URL, with bytes: Data) throws {
+        for name in try artifactBytes(for: storeURL).keys {
+            try fileManager.removeItem(
+                at: storeURL.deletingLastPathComponent().appendingPathComponent(name)
+            )
+        }
+        try bytes.write(to: storeURL)
+    }
+
+    private func readManifest(at archiveURL: URL) throws -> PersistenceArchiveManifest {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(
+            PersistenceArchiveManifest.self,
+            from: Data(contentsOf: archiveURL.appendingPathComponent("manifest.json"))
+        )
+    }
+
+    private func directoryNames(besides storeURL: URL) throws -> [String] {
+        try fileManager.contentsOfDirectory(
+            atPath: storeURL.deletingLastPathComponent().path
+        ).sorted()
+    }
+
+    private func publishedArchiveNames() -> [String] {
+        let directory = testRoot.appendingPathComponent("archives", isDirectory: true)
+        return ((try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? []).sorted()
+    }
+
     private func makeService() -> PersistenceRecoveryService {
         PersistenceRecoveryService(
             fileManager: fileManager,
@@ -1002,4 +1388,9 @@ final class PersistenceRecoveryTests: XCTestCase {
         }
         return result
     }
+}
+
+@MainActor
+private final class OpenGate {
+    var allowsOpen = false
 }

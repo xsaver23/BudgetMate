@@ -24,6 +24,24 @@ export type GateCMutationResult = {
   replayed: boolean;
 };
 
+const conflictReasons = [
+  "version-conflict", "already-exists", "record-not-found", "remote-deleted", "predecessor-conflict",
+  "idempotency-mismatch", "member-unavailable", "permission-denied"
+] as const;
+
+export type GateCConflictReason = (typeof conflictReasons)[number];
+
+export type GateCConflict = {
+  mutation: QueuedGateCFinancialMutation;
+  reason: GateCConflictReason;
+  /** The expected version sent to the server. Absent for successors held for review. */
+  attemptedRowVersion?: number;
+};
+
+export type GateCConflictResolution =
+  | { action: "accept-remote" }
+  | { action: "replace"; mutation: QueuedGateCFinancialMutation };
+
 export type GateCOutboxStorage = Pick<Storage, "getItem" | "setItem">;
 
 export class GateCFinancialOutboxStorageError extends Error {
@@ -33,87 +51,315 @@ export class GateCFinancialOutboxStorageError extends Error {
   }
 }
 
+type JournalEntry = {
+  mutation: QueuedGateCFinancialMutation;
+  sendVersion?: number;
+  conflict?: GateCConflictReason;
+  reviewedReplacement?: true;
+};
+
+type Journal = {
+  version: 2;
+  entries: JournalEntry[];
+  retiredMutationIds: string[];
+};
+
+const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const inFlightByStorage = new WeakMap<GateCOutboxStorage, Map<string, Promise<GateCMutationResult[]>>>();
+
+function idKey(id: string) {
+  // PostgreSQL treats both cases of a UUID as the same identity.
+  return uuidPattern.test(id) ? id.toLowerCase() : id;
+}
+
+function mutationId(mutation: QueuedGateCFinancialMutation) {
+  return idKey(mutation.parameters.p_client_mutation_id);
+}
+
+function recordKey({ userId, rpcName, parameters }: QueuedGateCFinancialMutation) {
+  return JSON.stringify([userId, parameters.p_budget_id, rpcName, parameters.p_record_id].map(idKey));
+}
+
+function recordHeads(entries: JournalEntry[]) {
+  const seen = new Set<string>();
+  return entries.filter(({ mutation }) => {
+    const key = recordKey(mutation);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonemptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isRowVersion(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 function isMutation(value: unknown, userId: string): value is QueuedGateCFinancialMutation {
-  if (!value || typeof value !== "object") return false;
-  const candidate = value as Partial<QueuedGateCFinancialMutation>;
-  const parameters = candidate.parameters as Partial<GateCMutationParameters> | undefined;
-  return candidate.userId === userId &&
-    (candidate.rpcName === "mutate_budget_transaction" || candidate.rpcName === "mutate_budget_settlement") &&
-    typeof candidate.queuedAt === "string" &&
-    !!parameters &&
-    typeof parameters.p_budget_id === "string" &&
-    typeof parameters.p_record_id === "string" &&
-    typeof parameters.p_expected_row_version === "number" &&
-    typeof parameters.p_client_mutation_id === "string" &&
+  if (!isObject(value) || !isObject(value.parameters)) return false;
+  const parameters = value.parameters;
+  return isNonemptyString(userId) && value.userId === userId &&
+    (value.rpcName === "mutate_budget_transaction" || value.rpcName === "mutate_budget_settlement") &&
+    isNonemptyString(value.queuedAt) &&
+    isNonemptyString(parameters.p_budget_id) &&
+    isNonemptyString(parameters.p_record_id) &&
+    isRowVersion(parameters.p_expected_row_version) &&
+    isNonemptyString(parameters.p_client_mutation_id) &&
     (parameters.p_operation === "insert" || parameters.p_operation === "update" || parameters.p_operation === "delete") &&
-    !!parameters.p_payload && typeof parameters.p_payload === "object";
+    isObject(parameters.p_payload);
+}
+
+function isEntry(value: unknown, userId: string): value is JournalEntry {
+  if (!isObject(value) || !isMutation(value.mutation, userId)) return false;
+  const parameters = value.mutation.parameters;
+  return (value.sendVersion === undefined ||
+    (isRowVersion(value.sendVersion) && value.sendVersion > parameters.p_expected_row_version &&
+      parameters.p_operation !== "insert" && value.reviewedReplacement === undefined)) &&
+    (value.conflict === undefined || conflictReasons.some((reason) => reason === value.conflict)) &&
+    (value.reviewedReplacement === undefined || value.reviewedReplacement === true);
+}
+
+function emptyJournal(): Journal {
+  return { version: 2, entries: [], retiredMutationIds: [] };
+}
+
+function parseJournal(value: unknown, userId: string): Journal {
+  if (Array.isArray(value) && value.every((item) => isMutation(item, userId))) {
+    // The original array has neither quarantine state nor version adjustments.
+    value = { ...emptyJournal(), entries: value.map((mutation) => ({ mutation })) };
+  }
+  if (isObject(value) && value.version === 2 &&
+    Array.isArray(value.entries) && value.entries.every((entry) => isEntry(entry, userId)) &&
+    Array.isArray(value.retiredMutationIds) && value.retiredMutationIds.every(isNonemptyString)) {
+    const retiredMutationIds = value.retiredMutationIds.map(idKey);
+    const ids = [...value.entries.map(({ mutation }) => mutationId(mutation)), ...retiredMutationIds];
+    if (new Set(ids).size === ids.length) {
+      return { version: 2, entries: value.entries, retiredMutationIds };
+    }
+  }
+  throw new GateCFinancialOutboxStorageError("Queued financial changes on this device are invalid and were not sent.");
 }
 
 function defaultStorage(): GateCOutboxStorage {
-  if (typeof window === "undefined" || !window.localStorage) {
-    throw new GateCFinancialOutboxStorageError();
+  try {
+    if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+  } catch {
+    // Access to localStorage itself can fail in restricted browser contexts.
   }
-  return window.localStorage;
+  throw new GateCFinancialOutboxStorageError();
 }
 
-/**
- * User-scoped, browser-local Gate C journal. It deliberately stores only the
- * idempotent RPC request, never authentication material. A completed request
- * is removed only after the server returns a normal or replayed receipt.
- */
-export class GateCFinancialOutbox {
-  private readonly inFlight = new Map<string, Promise<GateCMutationResult[]>>();
+function serverConflict(error: unknown, { rpcName, parameters }: QueuedGateCFinancialMutation): GateCConflictReason | undefined {
+  if (!isObject(error)) return undefined;
+  const entity = rpcName === "mutate_budget_transaction" ? "transaction" : "settlement";
+  const insert = parameters.p_operation === "insert";
 
+  // These RPC rejections apply to the submitted record. Do not classify
+  // generic authorization or database failures as a decision on a change.
+  if (error.code === "P0001" && error.message === "idempotency_mismatch") return "idempotency-mismatch";
+  if ((error.code === "42501" && error.message === "member_reference_forbidden") ||
+      (error.code === "22023" && error.message === "invalid_member_reference")) return "member-unavailable";
+  if (error.code === "42501" && (error.message === "The caller is not an active household member." ||
+      error.message === `Only the authenticated creator or household owner can mutate this ${entity}.`)) {
+    return "permission-denied";
+  }
+  if (!insert && (error.code === "PT409" || error.code === "40001") &&
+    error.message === `The ${entity} changed on another device.`) {
+    return "version-conflict";
+  }
+  if (insert && error.code === "23505" &&
+    (error.message === `The ${entity} already exists.` ||
+      error.message === `duplicate key value violates unique constraint "budget_${entity}s_pkey"`)) {
+    return "already-exists";
+  }
+  if (error.code === "P0002") {
+    if (error.message === "remote_deleted") return "remote-deleted";
+    if (!insert && error.message === "record_not_found") return "record-not-found";
+  }
+  return undefined;
+}
+
+function expectedVersion(entry: JournalEntry) {
+  return entry.sendVersion ?? entry.mutation.parameters.p_expected_row_version;
+}
+
+function isReceipt(value: unknown, entry: JournalEntry): value is GateCMutationResult {
+  const request = entry.mutation.parameters;
+  return isObject(value) &&
+    typeof value.record_id === "string" && idKey(value.record_id) === idKey(request.p_record_id) &&
+    isRowVersion(value.row_version) && value.row_version === expectedVersion(entry) + 1 &&
+    value.deleted === (request.p_operation === "delete") &&
+    typeof value.replayed === "boolean";
+}
+
+function acknowledge(entry: JournalEntry, successor: JournalEntry | undefined, result: GateCMutationResult) {
+  if (!successor || successor.conflict || successor.sendVersion !== undefined ||
+    entry.reviewedReplacement || result.deleted || successor.mutation.parameters.p_operation === "insert") return;
+
+  const base = successor.mutation.parameters.p_expected_row_version;
+  if (base === entry.mutation.parameters.p_expected_row_version || base === expectedVersion(entry)) {
+    // Save this exact outgoing version with the queue before the first attempt.
+    // Later retries must use it with the same mutation ID, even after reload.
+    successor.sendVersion = result.row_version;
+  }
+}
+
+/** User-scoped browser journal for idempotent RPC requests and explicit conflict review. */
+export class GateCFinancialOutbox {
   constructor(private readonly configuredStorage?: GateCOutboxStorage) {}
 
   enqueue(mutation: QueuedGateCFinancialMutation): QueuedGateCFinancialMutation {
-    const pending = this.load(mutation.userId);
-    const existing = pending.find(
-      (candidate) => candidate.parameters.p_client_mutation_id === mutation.parameters.p_client_mutation_id
-    );
+    const userId = mutation.userId;
+    if (!isMutation(mutation, userId)) {
+      throw new GateCFinancialOutboxStorageError("This financial change is invalid.");
+    }
+
+    const journal = this.load(userId);
+    const id = mutationId(mutation);
+    const existing = journal.entries.find((entry) => mutationId(entry.mutation) === id)?.mutation;
     if (existing) {
-      if (
-        existing.userId !== mutation.userId ||
-        existing.rpcName !== mutation.rpcName ||
-        JSON.stringify(existing.parameters) !== JSON.stringify(mutation.parameters)
-      ) {
+      if (existing.rpcName !== mutation.rpcName ||
+        JSON.stringify(existing.parameters) !== JSON.stringify(mutation.parameters)) {
         throw new GateCFinancialOutboxStorageError("A pending financial change has a conflicting mutation id.");
       }
       return existing;
     }
-    this.save(mutation.userId, [...pending, mutation]);
+    if (journal.retiredMutationIds.includes(id)) {
+      throw new GateCFinancialOutboxStorageError("This financial change uses a retired mutation id.");
+    }
+
+    journal.entries.push({ mutation });
+    this.save(userId, journal);
     return mutation;
   }
 
+  /** All unresolved original requests in journal order, including conflicts and held successors. */
   pending(userId: string): QueuedGateCFinancialMutation[] {
-    return this.load(userId);
+    return this.load(userId).entries.map(({ mutation }) => mutation);
   }
 
+  /** The first reviewable conflict per scoped record. Its successors remain visible through pending(). */
+  listGateCConflicts(userId: string): GateCConflict[] {
+    return recordHeads(this.load(userId).entries).flatMap((entry) => {
+      if (!entry.conflict) return [];
+      return [{
+        mutation: entry.mutation,
+        reason: entry.conflict,
+        ...(entry.conflict === "predecessor-conflict" ? {} : { attemptedRowVersion: expectedVersion(entry) })
+      }];
+    });
+  }
+
+  resolveGateCConflict(userId: string, conflictMutationId: string, decision: GateCConflictResolution): void {
+    const journal = this.load(userId);
+    const id = idKey(conflictMutationId);
+    const entry = recordHeads(journal.entries).find(({ mutation, conflict }) => conflict && mutationId(mutation) === id);
+    if (!entry) {
+      throw new GateCFinancialOutboxStorageError("This financial conflict is no longer available for review.");
+    }
+
+    let replacement: JournalEntry | undefined;
+    if (decision?.action === "replace") {
+      const mutation = decision.mutation;
+      if (!isMutation(mutation, userId) || recordKey(mutation) !== recordKey(entry.mutation) ||
+        !uuidPattern.test(mutation.parameters.p_client_mutation_id) ||
+        (mutation.parameters.p_operation === "insert") !== (mutation.parameters.p_expected_row_version === 0)) {
+        throw new GateCFinancialOutboxStorageError("The reviewed change does not match this financial conflict.");
+      }
+      const newId = mutationId(mutation);
+      if (journal.retiredMutationIds.includes(newId) ||
+        journal.entries.some((candidate) => mutationId(candidate.mutation) === newId)) {
+        throw new GateCFinancialOutboxStorageError("The reviewed change requires a fresh mutation id.");
+      }
+      replacement = { mutation, reviewedReplacement: true };
+    } else if (decision?.action !== "accept-remote") {
+      throw new GateCFinancialOutboxStorageError("This financial conflict decision is invalid.");
+    }
+
+    const index = journal.entries.indexOf(entry);
+    const key = recordKey(entry.mutation);
+    const successor = journal.entries.slice(index + 1).find(({ mutation }) => recordKey(mutation) === key);
+    if (successor) {
+      // A decision for this change does not approve the later intent.
+      successor.conflict = "predecessor-conflict";
+    }
+    if (replacement) {
+      journal.entries[index] = replacement;
+    } else {
+      journal.entries.splice(index, 1);
+    }
+    journal.retiredMutationIds.push(id);
+    this.save(userId, journal);
+  }
+
+  /** Quarantines record conflicts and returns committed receipts. Other failures reject for retry. */
   async flush(
     userId: string,
     execute: (mutation: QueuedGateCFinancialMutation) => Promise<GateCMutationResult>
   ): Promise<GateCMutationResult[]> {
-    const afterPrevious = this.inFlight.get(userId) ?? Promise.resolve([]);
-    const run = afterPrevious.catch(() => []).then(async () => {
-      const results: GateCMutationResult[] = [];
-      while (true) {
-        const next = this.load(userId)[0];
-        if (!next) return results;
-        const result = await execute(next);
-        const remaining = this.load(userId).filter(
-          (candidate) => candidate.parameters.p_client_mutation_id !== next.parameters.p_client_mutation_id
-        );
-        this.save(userId, remaining);
-        results.push(result);
-      }
-    });
-    this.inFlight.set(userId, run);
+    const storage = this.storage();
+    let inFlight = inFlightByStorage.get(storage);
+    if (!inFlight) {
+      inFlight = new Map();
+      inFlightByStorage.set(storage, inFlight);
+    }
+
+    const afterPrevious = inFlight.get(userId) ?? Promise.resolve([]);
+    const run = afterPrevious.catch(() => []).then(() => this.drain(userId, execute));
+    inFlight.set(userId, run);
     try {
       return await run;
     } finally {
-      if (this.inFlight.get(userId) === run) {
-        this.inFlight.delete(userId);
+      if (inFlight.get(userId) === run) inFlight.delete(userId);
+    }
+  }
+
+  private async drain(userId: string, execute: (mutation: QueuedGateCFinancialMutation) => Promise<GateCMutationResult>) {
+    const results: GateCMutationResult[] = [];
+    while (true) {
+      const next = recordHeads(this.load(userId).entries).find((entry) => !entry.conflict);
+      if (!next) return results;
+
+      const owner = JSON.stringify(next);
+      const key = recordKey(next.mutation);
+      const id = mutationId(next.mutation);
+      const parameters = { ...next.mutation.parameters, p_expected_row_version: expectedVersion(next) };
+      let outcome: { ok: true; receipt: GateCMutationResult } | { ok: false; error: unknown };
+      try {
+        outcome = { ok: true, receipt: await execute({ ...next.mutation, parameters }) };
+      } catch (error) {
+        outcome = { ok: false, error };
       }
+
+      // Enqueue and review can write while the RPC is outstanding. Apply its
+      // outcome only to the entry that still owns this record's next update.
+      const journal = this.load(userId);
+      const entry = journal.entries.find(({ mutation }) => recordKey(mutation) === key);
+      if (!entry || JSON.stringify(entry) !== owner) continue;
+      if (!outcome.ok) {
+        const conflict = serverConflict(outcome.error, entry.mutation);
+        if (!conflict) throw outcome.error;
+        entry.conflict = conflict;
+        this.save(userId, journal);
+        continue;
+      }
+      const result = outcome.receipt;
+      if (!isReceipt(result, entry)) {
+        throw new Error("Financial change did not receive a valid server receipt.");
+      }
+      journal.entries.splice(journal.entries.indexOf(entry), 1);
+      journal.retiredMutationIds.push(id);
+      const successor = journal.entries.find(({ mutation }) => recordKey(mutation) === key);
+      acknowledge(entry, successor, result);
+      this.save(userId, journal);
+      results.push(result);
     }
   }
 
@@ -121,29 +367,26 @@ export class GateCFinancialOutbox {
     return `budgetmate.gate-c-financial-outbox.v1:${userId}`;
   }
 
-  private load(userId: string): QueuedGateCFinancialMutation[] {
+  private load(userId: string): Journal {
     let raw: string | null;
     try {
       raw = this.storage().getItem(this.key(userId));
     } catch {
       throw new GateCFinancialOutboxStorageError();
     }
-    if (!raw) return [];
+    if (raw === null) return emptyJournal();
+    let parsed: unknown;
     try {
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed) || !parsed.every((item) => isMutation(item, userId))) {
-        throw new GateCFinancialOutboxStorageError("Queued financial changes on this device are invalid and were not sent.");
-      }
-      return parsed;
-    } catch (error) {
-      if (error instanceof GateCFinancialOutboxStorageError) throw error;
+      parsed = JSON.parse(raw);
+    } catch {
       throw new GateCFinancialOutboxStorageError("Queued financial changes on this device are invalid and were not sent.");
     }
+    return parseJournal(parsed, userId);
   }
 
-  private save(userId: string, mutations: QueuedGateCFinancialMutation[]) {
+  private save(userId: string, journal: Journal) {
     try {
-      this.storage().setItem(this.key(userId), JSON.stringify(mutations));
+      this.storage().setItem(this.key(userId), JSON.stringify(journal));
     } catch {
       throw new GateCFinancialOutboxStorageError();
     }
@@ -152,4 +395,18 @@ export class GateCFinancialOutbox {
   private storage(): GateCOutboxStorage {
     return this.configuredStorage ?? defaultStorage();
   }
+}
+
+const browserOutbox = new GateCFinancialOutbox();
+
+export function listGateCConflicts(userId: string): GateCConflict[] {
+  return browserOutbox.listGateCConflicts(userId);
+}
+
+/**
+ * Resolves the current journal entry locally. Supply a fresh UUID and the reviewed
+ * expected version for a replacement. Replay remains under the caller's rollout gate.
+ */
+export function resolveGateCConflict(userId: string, mutationId: string, decision: GateCConflictResolution): void {
+  browserOutbox.resolveGateCConflict(userId, mutationId, decision);
 }

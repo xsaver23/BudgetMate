@@ -37,20 +37,29 @@ final class CloudSyncStore: ObservableObject {
     private var activeFullSync: ActiveFullSync?
     private var pendingMutationTask: Task<Void, Never>?
     private var pendingMutationToken: UUID?
-    private var transactionSaveRevisions: [UUID: Int] = [:]
-    private var settlementSaveRevisions: [UUID: Int] = [:]
-    private var acknowledgedTransactionRowVersions: [UUID: Int64] = [:]
-    private var acknowledgedSettlementRowVersions: [UUID: Int64] = [:]
+    private let outbox: FinancialOutbox
     private var pendingCloudDeletions: [PendingCloudDeletion]
     private var lastStatusScopeKey: String?
 
     init(service: SupabaseBudgetSyncService? = nil, userDefaults: UserDefaults = .standard) {
         self.service = service ?? SupabaseBudgetSyncService()
         self.userDefaults = userDefaults
+        outbox = FinancialOutbox(defaults: userDefaults)
         pendingCloudDeletions = Self.loadPendingCloudDeletions(
             from: userDefaults,
             key: Self.pendingCloudDeletionsKey
         )
+        // Import only safety-checked v2 deletions. Persist first, then retire
+        // the old copy. Repeating an interrupted import is idempotent.
+        if !pendingCloudDeletions.isEmpty {
+            do {
+                try outbox.importDeletions(pendingCloudDeletions)
+                pendingCloudDeletions.removeAll { $0.entity == .transaction || $0.entity == .settlement }
+                persistPendingCloudDeletions()
+            } catch {
+                markFailed(error, context: "Restoring pending deletions")
+            }
+        }
     }
 
     var hasSyncIssue: Bool {
@@ -184,20 +193,6 @@ final class CloudSyncStore: ObservableObject {
                     for: request.userScopeId,
                     budgetScopeId: request.budgetScopeId ?? request.userScopeId
                 )
-                let scopeUserId = request.userScopeId
-                let scopeBudgetId = request.budgetScopeId ?? request.userScopeId
-                let pendingDeletedTransactionIDs = Set<UUID>(self.pendingCloudDeletions.compactMap { deletion -> UUID? in
-                    guard case .transaction = deletion.entity,
-                          deletion.userScopeId == scopeUserId,
-                          deletion.budgetScopeId == scopeBudgetId else { return nil }
-                    return deletion.recordId
-                })
-                let pendingDeletedSettlementIDs = Set<UUID>(self.pendingCloudDeletions.compactMap { deletion -> UUID? in
-                    guard case .settlement = deletion.entity,
-                          deletion.userScopeId == scopeUserId,
-                          deletion.budgetScopeId == scopeBudgetId else { return nil }
-                    return deletion.recordId
-                })
                 return try await self.service.sync(
                     settings: request.settings,
                     shouldPushSettings: request.shouldPushSettings,
@@ -209,19 +204,16 @@ final class CloudSyncStore: ObservableObject {
                     userScopeId: request.userScopeId,
                     userEmail: request.userEmail,
                     budgetScopeId: request.budgetScopeId,
-                    pendingDeletedTransactionIDs: pendingDeletedTransactionIDs,
-                    pendingDeletedSettlementIDs: pendingDeletedSettlementIDs
+                    outbox: self.outbox
                 )
             }
-            do {
-                try request.context.save()
-            } catch {
-                markFailed(error, context: "Saving merged cloud data")
-                throw error
-            }
-            if SupabaseBudgetSyncService.shouldDeferFinancialWrites(
-                transactions: request.transactions,
-                settlements: request.settlements
+            let scope = FinancialScope(request.userScopeId, request.budgetScopeId)
+            if summary.hasFinancialConflicts {
+                markFailed(SupabaseBudgetSyncError.sharedDataMutationConflict, context: "Financial changes need review")
+            } else if summary.ambiguousFinancialRows {
+                markFailed(FinancialQueueError.ambiguousLocalChanges, context: "Checking duplicate financial changes")
+            } else if !service.financialWritesEnabled && (
+                summary.deferredFinancialWrites || outbox.jobs.contains { $0.record.scope == scope }
             ) {
                 markFailed(
                     SupabaseBudgetSyncError.sharedDataSafetyDisabled,
@@ -394,6 +386,12 @@ final class CloudSyncStore: ObservableObject {
     }
 
     func markSynced() {
+        if let lastStatusScopeKey, outbox.jobs.contains(where: {
+            $0.conflict != nil && "\($0.record.scope.user)|\($0.record.scope.budget)" == lastStatusScopeKey
+        }) {
+            markFailed(SupabaseBudgetSyncError.sharedDataMutationConflict, context: "Financial changes need review")
+            return
+        }
         lastErrorMessage = nil
         lastDiagnosticMessage = nil
         lastSyncedAt = .now
@@ -545,52 +543,9 @@ final class CloudSyncStore: ObservableObject {
         userScopeId: String,
         budgetScopeId: String? = nil
     ) {
-        let deletion = PendingCloudDeletion(
-            entity: .transaction,
-            recordId: transactionId,
-            userScopeId: userScopeId,
-            budgetScopeId: budgetScopeId ?? userScopeId,
-            expectedRowVersion: expectedRowVersion,
-            mutationId: UUID()
-        )
-        transactionSaveRevisions[transactionId, default: 0] += 1
-        if let durableDeletion = Self.resolvedPendingCloudDeletion(
-            deletion,
-            acknowledgedRowVersion: nil
-        ) {
-            recordPendingCloudDeletion(durableDeletion)
-        }
-        guard SharedDataSafetyGate.isEnabled else {
-            markFailed(SupabaseBudgetSyncError.sharedDataSafetyDisabled, context: "Deleting transaction in the cloud")
-            return
-        }
-        enqueueSave(
-            operation: {
-                guard let durableDeletion = Self.resolvedPendingCloudDeletion(
-                    deletion,
-                    acknowledgedRowVersion: self.acknowledgedTransactionRowVersions[transactionId]
-                ),
-                let expectedRowVersion = durableDeletion.expectedRowVersion,
-                let mutationId = durableDeletion.mutationId else {
-                    return
-                }
-                self.recordPendingCloudDeletion(durableDeletion)
-                do {
-                    _ = try await self.service.deleteTransactionSafely(
-                        id: transactionId,
-                        expectedRowVersion: expectedRowVersion,
-                        userScopeId: userScopeId,
-                        budgetScopeId: budgetScopeId,
-                        mutationId: mutationId
-                    )
-                    self.clearPendingCloudDeletion(durableDeletion)
-                    self.acknowledgedTransactionRowVersions.removeValue(forKey: transactionId)
-                } catch SupabaseBudgetSyncError.remoteDeleted {
-                    self.clearPendingCloudDeletion(durableDeletion)
-                    self.acknowledgedTransactionRowVersions.removeValue(forKey: transactionId)
-                    throw SupabaseBudgetSyncError.remoteDeleted
-                }
-            }
+        queueDeletion(
+            FinancialRecord(scope: FinancialScope(userScopeId, budgetScopeId), entity: .transaction, id: transactionId),
+            version: expectedRowVersion
         )
     }
 
@@ -603,134 +558,25 @@ final class CloudSyncStore: ObservableObject {
         userScopeId: String,
         budgetScopeId: String? = nil
     ) {
-        guard !transactions.isEmpty else { return }
-
-        guard SharedDataSafetyGate.isEnabled else {
-            transactions.forEach { $0.needsSync = true }
-            markFailed(SupabaseBudgetSyncError.sharedDataSafetyDisabled, context: "Saving transactions to the cloud")
-            return
-        }
-
-        let revisions = transactions.map { transaction -> (
-            transaction: Transaction,
-            id: UUID,
-            revision: Int,
-            mutationId: UUID,
-            operation: String,
-            expectedRowVersion: Int64,
-            payload: Result<TransactionMutationPayload, Error>
-        ) in
-            transaction.needsSync = true
-            let transactionId = transaction.id
-            let revision = transactionSaveRevisions[transactionId, default: 0] + 1
-            transactionSaveRevisions[transactionId] = revision
-            let mutationId = UUID()
-            transaction.lastMutationId = mutationId
-            let rowVersion = transaction.rowVersion
-            let payload = Result {
-                try transaction.validateForSync()
-                return TransactionMutationPayload(transaction: transaction)
+        let scope = FinancialScope(userScopeId, budgetScopeId)
+        let scoped = transactions.filter { $0.ownerUserId == scope.budget }
+        let groups = Dictionary(grouping: scoped, by: \.id)
+        var visited = Set<UUID>()
+        for transaction in scoped where visited.insert(transaction.id).inserted {
+            if let copies = groups[transaction.id], copies.contains(where: { $0 !== transaction }) {
+                copies.forEach { $0.needsSync = true }
+                markFailed(FinancialQueueError.ambiguousLocalChanges, context: "Checking duplicate transactions")
+                continue
             }
-            return (
-                transaction,
-                transactionId,
-                revision,
-                mutationId,
-                rowVersion == nil ? "insert" : "update",
-                rowVersion ?? 0,
-                payload
-            )
+            queueEdit(transaction, scope: scope)
         }
-        enqueueSave(
-            operation: {
-                do {
-                    for entry in revisions {
-                        let result = try await self.service.mutateTransaction(
-                            id: entry.id,
-                            expectedRowVersion: entry.expectedRowVersion,
-                            payload: try entry.payload.get(),
-                            operation: entry.operation,
-                            userScopeId: userScopeId,
-                            budgetScopeId: budgetScopeId,
-                            mutationId: entry.mutationId
-                        )
-                        self.acknowledgedTransactionRowVersions[entry.id] = result.rowVersion
-                        if self.transactionSaveRevisions[entry.id] == entry.revision {
-                            entry.transaction.rowVersion = result.rowVersion
-                        }
-                    }
-                } catch SupabaseBudgetSyncError.remoteDeleted {
-                    for entry in revisions
-                    where self.transactionSaveRevisions[entry.id] == entry.revision {
-                        entry.transaction.needsSync = false
-                        self.transactionSaveRevisions.removeValue(forKey: entry.id)
-                    }
-                    throw SupabaseBudgetSyncError.remoteDeleted
-                }
-            },
-            onSuccess: { [weak self] in
-                guard let self else { return }
-                for entry in revisions
-                where self.transactionSaveRevisions[entry.id] == entry.revision {
-                    entry.transaction.needsSync = false
-                    self.transactionSaveRevisions.removeValue(forKey: entry.id)
-                    self.acknowledgedTransactionRowVersions.removeValue(forKey: entry.id)
-                }
-            }
-        )
+        if scoped.count != transactions.count {
+            markFailed(FinancialQueueError.ambiguousLocalChanges, context: "Checking budget ownership")
+        }
     }
 
     func saveSettlement(_ settlement: Settlement, userScopeId: String, budgetScopeId: String? = nil) {
-        guard SharedDataSafetyGate.isEnabled else {
-            settlement.needsSync = true
-            markFailed(SupabaseBudgetSyncError.sharedDataSafetyDisabled, context: "Saving settlement to the cloud")
-            return
-        }
-        settlement.needsSync = true
-        let settlementId = settlement.id
-        let revision = settlementSaveRevisions[settlementId, default: 0] + 1
-        settlementSaveRevisions[settlementId] = revision
-        let mutationId = UUID()
-        settlement.lastMutationId = mutationId
-        let rowVersion = settlement.rowVersion
-        let payload = Result {
-            try settlement.validateForSync()
-            return SettlementMutationPayload(settlement: settlement)
-        }
-        enqueueSave(
-            operation: {
-                do {
-                    let result = try await self.service.mutateSettlement(
-                        id: settlementId,
-                        expectedRowVersion: rowVersion ?? 0,
-                        payload: try payload.get(),
-                        operation: rowVersion == nil ? "insert" : "update",
-                        userScopeId: userScopeId,
-                        budgetScopeId: budgetScopeId,
-                        mutationId: mutationId
-                    )
-                    self.acknowledgedSettlementRowVersions[settlementId] = result.rowVersion
-                    if self.settlementSaveRevisions[settlementId] == revision {
-                        settlement.rowVersion = result.rowVersion
-                        settlement.lastMutationId = mutationId
-                    }
-                } catch SupabaseBudgetSyncError.remoteDeleted {
-                    if self.settlementSaveRevisions[settlementId] == revision {
-                        settlement.needsSync = false
-                        self.settlementSaveRevisions.removeValue(forKey: settlementId)
-                    }
-                    throw SupabaseBudgetSyncError.remoteDeleted
-                }
-            },
-            onSuccess: { [weak self, weak settlement] in
-                guard let self,
-                      let settlement,
-                      self.settlementSaveRevisions[settlementId] == revision else { return }
-                settlement.needsSync = false
-                self.settlementSaveRevisions.removeValue(forKey: settlementId)
-                self.acknowledgedSettlementRowVersions.removeValue(forKey: settlementId)
-            }
-        )
+        queueEdit(settlement, scope: FinancialScope(userScopeId, budgetScopeId))
     }
 
     func deleteSettlement(_ settlement: Settlement, userScopeId: String, budgetScopeId: String? = nil) {
@@ -748,53 +594,114 @@ final class CloudSyncStore: ObservableObject {
         userScopeId: String,
         budgetScopeId: String? = nil
     ) {
-        let deletion = PendingCloudDeletion(
-            entity: .settlement,
-            recordId: settlementId,
-            userScopeId: userScopeId,
-            budgetScopeId: budgetScopeId ?? userScopeId,
-            expectedRowVersion: expectedRowVersion,
-            mutationId: UUID()
+        queueDeletion(
+            FinancialRecord(scope: FinancialScope(userScopeId, budgetScopeId), entity: .settlement, id: settlementId),
+            version: expectedRowVersion
         )
-        settlementSaveRevisions[settlementId, default: 0] += 1
-        if let durableDeletion = Self.resolvedPendingCloudDeletion(
-            deletion,
-            acknowledgedRowVersion: nil
-        ) {
-            recordPendingCloudDeletion(durableDeletion)
+    }
+
+    private func queueDeletion(_ record: FinancialRecord, version: Int64?) {
+        // A never-uploaded local row needs no cloud delete. A queued insert
+        // can acquire a delete successor, but it cannot run before the receipt.
+        if version == nil {
+            guard let predecessor = outbox.jobs.last(where: { $0.record == record }),
+                  predecessor.intent != .delete, predecessor.capturedVersion == 0 else { return }
         }
-        guard SharedDataSafetyGate.isEnabled else {
-            markFailed(SupabaseBudgetSyncError.sharedDataSafetyDisabled, context: "Deleting settlement in the cloud")
+        queue(FinancialMutation(record: record, intent: .delete, version: version), model: nil)
+    }
+
+    private func queueEdit<Model: LocalFinancialModel>(_ model: Model, scope: FinancialScope) {
+        guard model.ownerUserId == scope.budget else {
+            markFailed(FinancialQueueError.ambiguousLocalChanges, context: "Checking budget ownership")
             return
         }
-        enqueueSave(
-            operation: {
-                guard let durableDeletion = Self.resolvedPendingCloudDeletion(
-                    deletion,
-                    acknowledgedRowVersion: self.acknowledgedSettlementRowVersions[settlementId]
-                ),
-                let expectedRowVersion = durableDeletion.expectedRowVersion,
-                let mutationId = durableDeletion.mutationId else {
-                    return
-                }
-                self.recordPendingCloudDeletion(durableDeletion)
-                do {
-                    _ = try await self.service.deleteSettlementSafely(
-                        id: settlementId,
-                        expectedRowVersion: expectedRowVersion,
-                        userScopeId: userScopeId,
-                        budgetScopeId: budgetScopeId,
-                        mutationId: mutationId
-                    )
-                    self.clearPendingCloudDeletion(durableDeletion)
-                    self.acknowledgedSettlementRowVersions.removeValue(forKey: settlementId)
-                } catch SupabaseBudgetSyncError.remoteDeleted {
-                    self.clearPendingCloudDeletion(durableDeletion)
-                    self.acknowledgedSettlementRowVersions.removeValue(forKey: settlementId)
-                    throw SupabaseBudgetSyncError.remoteDeleted
-                }
+        model.needsSync = true
+        do {
+            try model.validateForSync()
+            let record = FinancialRecord(scope: scope, entity: Model.financialEntity, id: model.financialID)
+            let job = FinancialMutation(record: record, intent: model.intent(aliases: [:]), version: model.rowVersion)
+            model.lastMutationId = job.mutationId
+            queue(job, model: model)
+        } catch {
+            markFailed(error, context: "Validating financial change")
+        }
+    }
+
+    private func queue(_ job: FinancialMutation, model: (any LocalFinancialModel)?) {
+        if activeFullSync == nil {
+            activateFullSyncScope(userScopeId: job.record.scope.user, budgetScopeId: job.record.scope.budget)
+        }
+        do {
+            try outbox.append(job)
+            try model?.modelContext?.save()
+        } catch {
+            markFailed(error, context: "Saving pending financial change")
+            return
+        }
+        guard service.financialWritesEnabled else {
+            markFailed(SupabaseBudgetSyncError.sharedDataSafetyDisabled, context: "Saving financial change")
+            return
+        }
+        enqueueSave {
+            guard let version = try await self.outbox.send(job, via: self.service),
+                  let receipt = self.outbox.jobs.first(where: {
+                      $0.record == job.record && $0.mutationId == job.mutationId
+                  }) else { return }
+            if let model {
+                guard !model.isDeleted, job.owns(model) else { return }
+                model.rowVersion = version
+                model.needsSync = false
+                try model.modelContext?.save()
             }
-        )
+            try self.outbox.retire([receipt])
+        }
+    }
+
+    func financialConflicts(userScopeId: String, budgetScopeId: String? = nil) -> [FinancialConflict] {
+        outbox.conflicts(in: FinancialScope(userScopeId, budgetScopeId))
+    }
+
+    func resolveFinancialConflict(
+        _ review: FinancialConflict,
+        with resolution: FinancialConflictResolution,
+        in context: ModelContext,
+        userScopeId: String,
+        budgetScopeId: String? = nil
+    ) throws {
+        let scope = FinancialScope(userScopeId, budgetScopeId)
+        guard activeFullSync == nil, pendingMutationTask == nil,
+              scope == review.record.scope,
+              let current = outbox.conflicts(in: scope).first(where: { $0.record == review.record }),
+              let remote = current.remote, current.observationID == review.observationID,
+              current.pending == review.pending, let last = current.pending.last else {
+            throw FinancialQueueError.staleReview
+        }
+        let rows = try ScopedFinancialRows(in: context, budget: scope.budget)
+        let local = rows.models(for: review.record)
+        let dirty = local.filter(\.needsSync)
+        guard dirty.count <= 1, dirty.allSatisfy({ model in
+            current.pending.contains { $0.owns(model) }
+        }) else { throw FinancialQueueError.ambiguousLocalChanges }
+
+        switch resolution {
+        case .acceptRemote:
+            service.acceptRemote(remote, record: review.record, rows: rows, in: context,
+                                 aliases: current.aliases, validMemberIds: current.validMemberIds)
+            try context.save()
+            try outbox.resolve(current, replacement: nil)
+        case .reapplyLocal(let expected):
+            guard expected > 0, remote.rowVersion == expected else { throw FinancialQueueError.staleReview }
+            var replacement = FinancialMutation(
+                record: review.record, intent: last.intent, version: last.capturedVersion,
+                aliases: last.aliases, previousLocalID: last.mutationId
+            )
+            replacement.expectedRowVersion = expected
+            try outbox.resolve(current, replacement: replacement)
+            if let model = dirty.first, last.intent != .delete {
+                model.lastMutationId = replacement.mutationId
+                try context.save()
+            }
+        }
     }
 
     func deleteAllBudgetData(userScopeId: String, budgetScopeId: String? = nil) {
@@ -900,40 +807,8 @@ final class CloudSyncStore: ObservableObject {
                     userScopeId: deletion.userScopeId,
                     budgetScopeId: deletion.budgetScopeId
                 )
-            case .transaction:
-                guard let expectedRowVersion = deletion.expectedRowVersion,
-                      let mutationId = deletion.mutationId else {
-                    throw SupabaseBudgetSyncError.unsafePendingDeletion
-                }
-                do {
-                    _ = try await service.deleteTransactionSafely(
-                        id: deletion.recordId,
-                        expectedRowVersion: expectedRowVersion,
-                        userScopeId: deletion.userScopeId,
-                        budgetScopeId: deletion.budgetScopeId,
-                        mutationId: mutationId
-                    )
-                } catch SupabaseBudgetSyncError.remoteDeleted {
-                    clearPendingCloudDeletion(deletion)
-                    throw SupabaseBudgetSyncError.remoteDeleted
-                }
-            case .settlement:
-                guard let expectedRowVersion = deletion.expectedRowVersion,
-                      let mutationId = deletion.mutationId else {
-                    throw SupabaseBudgetSyncError.unsafePendingDeletion
-                }
-                do {
-                    _ = try await service.deleteSettlementSafely(
-                        id: deletion.recordId,
-                        expectedRowVersion: expectedRowVersion,
-                        userScopeId: deletion.userScopeId,
-                        budgetScopeId: deletion.budgetScopeId,
-                        mutationId: mutationId
-                    )
-                } catch SupabaseBudgetSyncError.remoteDeleted {
-                    clearPendingCloudDeletion(deletion)
-                    throw SupabaseBudgetSyncError.remoteDeleted
-                }
+            case .transaction, .settlement:
+                throw SupabaseBudgetSyncError.unsafePendingDeletion
             }
             clearPendingCloudDeletion(deletion)
         }
@@ -947,7 +822,7 @@ final class CloudSyncStore: ObservableObject {
         case .member, .membership:
             return deletion
         case .transaction, .settlement:
-            guard let expectedRowVersion = deletion.expectedRowVersion ?? acknowledgedRowVersion,
+            guard let expectedRowVersion = acknowledgedRowVersion ?? deletion.expectedRowVersion,
                   let mutationId = deletion.mutationId else {
                 return nil
             }
@@ -1074,6 +949,7 @@ final class CloudSyncStore: ObservableObject {
     }
 
     static func isRetryable(_ error: Error) -> Bool {
+        if error is FinancialQueueError { return false }
         guard let error = error as? SupabaseBudgetSyncError else { return true }
         switch error {
         case .idempotencyMismatch,
@@ -1081,6 +957,7 @@ final class CloudSyncStore: ObservableObject {
              .mutationRecordNotFound,
              .invalidMemberReference,
              .memberReferenceForbidden,
+             .financialWriteForbidden,
              .invalidLocalMoneyAmount,
              .sharedDataMutationConflict,
              .sharedDataSafetyDisabled,
@@ -1245,5 +1122,374 @@ struct PendingCloudDeletion: Codable, Hashable {
 
     fileprivate var scopeKey: String {
         "\(userScopeId)|\(budgetScopeId)"
+    }
+}
+
+// SwiftData scopes financial rows by budget. RPCs and receipts additionally
+// belong to the signed-in user, and transaction and settlement IDs may overlap.
+struct FinancialScope: Codable, Hashable {
+    let user: String
+    let budget: String
+
+    init(_ user: String, _ budget: String?) {
+        self.user = UUID(uuidString: user)?.uuidString ?? user
+        self.budget = UUID(uuidString: budget ?? user)?.uuidString ?? budget ?? user
+    }
+}
+
+struct FinancialRecord: Codable, Hashable {
+    enum Entity: String, Codable { case transaction, settlement }
+
+    let scope: FinancialScope
+    let entity: Entity
+    let id: UUID
+}
+
+enum FinancialIntent: Codable, Equatable {
+    case transaction(TransactionMutationPayload)
+    case settlement(SettlementMutationPayload)
+    case delete
+}
+
+enum FinancialConflictReason: String, Codable {
+    case version, deleted, missing, idempotencyMismatch, memberUnavailable, permissionDenied
+
+    init?(_ error: Error) {
+        guard let error = error as? SupabaseBudgetSyncError else { return nil }
+        switch error {
+        case .sharedDataMutationConflict: self = .version
+        case .remoteDeleted: self = .deleted
+        case .mutationRecordNotFound: self = .missing
+        case .idempotencyMismatch: self = .idempotencyMismatch
+        case .memberReferenceForbidden, .invalidMemberReference: self = .memberUnavailable
+        case .financialWriteForbidden: self = .permissionDenied
+        default: return nil
+        }
+    }
+}
+
+struct FinancialMutation: Codable, Equatable {
+    let record: FinancialRecord
+    let mutationId: UUID
+    let intent: FinancialIntent
+    let capturedVersion: Int64
+    let aliases: [UUID: UUID]?
+    let previousLocalID: UUID?
+    var expectedRowVersion: Int64
+    var conflict: FinancialConflictReason?
+    var acknowledgedVersion: Int64?
+
+    init(
+        record: FinancialRecord, mutationId: UUID = UUID(), intent: FinancialIntent, version: Int64?,
+        aliases: [UUID: UUID]? = nil, previousLocalID: UUID? = nil
+    ) {
+        self.record = record
+        self.mutationId = mutationId
+        self.intent = intent
+        self.aliases = aliases
+        self.previousLocalID = previousLocalID
+        capturedVersion = version ?? 0
+        expectedRowVersion = version ?? 0
+    }
+
+    func owns(_ model: any LocalFinancialModel) -> Bool {
+        guard model.financialID == record.id, model.ownerUserId == record.scope.budget,
+              model.lastMutationId == mutationId || model.lastMutationId == nil ||
+              model.lastMutationId == previousLocalID else { return false }
+        let local = model.intent(aliases: aliases ?? [:])
+        if case .transaction(let sent) = intent, case .transaction(let current) = local {
+            return sent.comparable == current.comparable
+        }
+        return local == intent
+    }
+}
+
+enum ReviewedRemoteState {
+    case transaction(CloudTransactionRow)
+    case settlement(CloudSettlementRow)
+    case missing
+
+    var rowVersion: Int64? {
+        switch self {
+        case .transaction(let row): return row.rowVersion
+        case .settlement(let row): return row.rowVersion
+        case .missing: return nil
+        }
+    }
+}
+
+struct FinancialConflict {
+    let record: FinancialRecord
+    let reason: FinancialConflictReason
+    let pending: [FinancialMutation]
+    // A fresh complete pull is required after launch before resolving.
+    let remote: ReviewedRemoteState?
+    fileprivate let observationID: UUID?
+    fileprivate let aliases: [UUID: UUID]
+    fileprivate let validMemberIds: Set<UUID>
+}
+
+enum FinancialConflictResolution {
+    case acceptRemote
+    // Explicitly replace the reviewed chain with its final local intent.
+    case reapplyLocal(expectedRowVersion: Int64)
+}
+
+enum FinancialQueueError: LocalizedError {
+    case unreadable, staleReview, ambiguousLocalChanges, invalidReceipt
+
+    var errorDescription: String? {
+        switch self {
+        case .unreadable: return "Pending cloud changes could not be read. They have been kept on this device."
+        case .staleReview: return "Refresh and review the latest changes before resolving this conflict."
+        case .ambiguousLocalChanges: return "Multiple local changes need review before this record can sync."
+        case .invalidReceipt: return "The cloud acknowledgement did not match the pending change."
+        }
+    }
+}
+
+protocol LocalFinancialModel: PersistentModel {
+    static var financialEntity: FinancialRecord.Entity { get }
+    var financialID: UUID { get }
+    var ownerUserId: String { get }
+    var rowVersion: Int64? { get set }
+    var lastMutationId: UUID? { get set }
+    var needsSync: Bool { get set }
+    func validateForSync() throws
+    func intent(aliases: [UUID: UUID]) -> FinancialIntent
+}
+
+extension Transaction: LocalFinancialModel {
+    static var financialEntity: FinancialRecord.Entity { .transaction }
+    var financialID: UUID { id }
+    func intent(aliases: [UUID: UUID]) -> FinancialIntent {
+        .transaction(TransactionMutationPayload(transaction: self, memberAliases: aliases))
+    }
+}
+
+extension Settlement: LocalFinancialModel {
+    static var financialEntity: FinancialRecord.Entity { .settlement }
+    var financialID: UUID { id }
+    func intent(aliases: [UUID: UUID]) -> FinancialIntent {
+        .settlement(SettlementMutationPayload(settlement: self, memberAliases: aliases))
+    }
+}
+
+@MainActor
+struct ScopedFinancialRows {
+    let transactions: [Transaction]
+    let settlements: [Settlement]
+
+    init(in context: ModelContext, budget: String) throws {
+        transactions = try context.fetch(FetchDescriptor<Transaction>(
+            predicate: #Predicate { $0.ownerUserId == budget }
+        ))
+        settlements = try context.fetch(FetchDescriptor<Settlement>(
+            predicate: #Predicate { $0.ownerUserId == budget }
+        ))
+    }
+
+    func models(for record: FinancialRecord) -> [any LocalFinancialModel] {
+        switch record.entity {
+        case .transaction: return transactions.filter { $0.id == record.id }
+        case .settlement: return settlements.filter { $0.id == record.id }
+        }
+    }
+}
+
+// One ordered journal for both direct saves and full-sync recovery. Never
+// reconstruct an attempted RPC from a pull or from a subsequently edited model.
+@MainActor
+final class FinancialOutbox {
+    static let storageKey = "budgetmate.financialMutations.v1"
+    private let defaults: UserDefaults
+    private(set) var jobs: [FinancialMutation] = []
+    private(set) var unreadable = false
+    private struct Observation {
+        let id = UUID()
+        let remote: ReviewedRemoteState
+        let aliases: [UUID: UUID]
+        let validMemberIds: Set<UUID>
+    }
+    private var observations: [FinancialRecord: Observation] = [:]
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.storageKey) {
+            do {
+                jobs = try JSONDecoder().decode([FinancialMutation].self, from: data)
+            } catch {
+                // Leave an unrecognized journal intact. Recreating requests
+                // from SwiftData here could bypass a held conflict.
+                unreadable = true
+            }
+        }
+    }
+
+    private func commit(_ updated: [FinancialMutation]) throws {
+        guard !unreadable else { throw FinancialQueueError.unreadable }
+        let data = try JSONEncoder().encode(updated)
+        defaults.set(data, forKey: Self.storageKey)
+        jobs = updated
+    }
+
+    func importDeletions(_ deletions: [PendingCloudDeletion]) throws {
+        var updated = jobs
+        for deletion in deletions {
+            let entity: FinancialRecord.Entity
+            switch deletion.entity {
+            case .transaction: entity = .transaction
+            case .settlement: entity = .settlement
+            case .member, .membership: continue
+            }
+            guard let id = deletion.mutationId, let version = deletion.expectedRowVersion else {
+                throw SupabaseBudgetSyncError.unsafePendingDeletion
+            }
+            let record = FinancialRecord(
+                scope: FinancialScope(deletion.userScopeId, deletion.budgetScopeId),
+                entity: entity, id: deletion.recordId
+            )
+            if !updated.contains(where: { $0.record == record && $0.mutationId == id }) {
+                updated.append(FinancialMutation(record: record, mutationId: id, intent: .delete, version: version))
+            }
+        }
+        if updated != jobs { try commit(updated) }
+    }
+
+    func conflicts(in scope: FinancialScope) -> [FinancialConflict] {
+        jobs.compactMap { job in
+            guard job.record.scope == scope, let reason = job.conflict else { return nil }
+            let observation = observations[job.record]
+            return FinancialConflict(
+                record: job.record, reason: reason,
+                pending: jobs.filter { $0.record == job.record },
+                remote: observation?.remote, observationID: observation?.id,
+                aliases: observation?.aliases ?? [:], validMemberIds: observation?.validMemberIds ?? []
+            )
+        }
+    }
+
+    func observe(
+        scope: FinancialScope,
+        transactions: [CloudTransactionRow],
+        settlements: [CloudSettlementRow],
+        aliases: [UUID: UUID],
+        validMemberIds: Set<UUID>
+    ) {
+        for job in jobs where job.record.scope == scope && job.conflict != nil {
+            let remote: ReviewedRemoteState
+            switch job.record.entity {
+            case .transaction:
+                remote = transactions.first { $0.id == job.record.id }.map(ReviewedRemoteState.transaction) ?? .missing
+            case .settlement:
+                remote = settlements.first { $0.id == job.record.id }.map(ReviewedRemoteState.settlement) ?? .missing
+            }
+            observations[job.record] = Observation(remote: remote, aliases: aliases, validMemberIds: validMemberIds)
+        }
+    }
+
+    func resolve(_ review: FinancialConflict, replacement: FinancialMutation?) throws {
+        var updated = jobs.filter { $0.record != review.record }
+        if let replacement { updated.append(replacement) }
+        try commit(updated)
+        observations.removeValue(forKey: review.record)
+    }
+
+    func append(_ job: FinancialMutation) throws {
+        var updated = jobs
+        var next = job
+        if let index = updated.lastIndex(where: { $0.record == job.record }),
+           let version = updated[index].acknowledgedVersion {
+            Self.advance(&next, after: updated[index], version: version)
+            updated.remove(at: index)
+        }
+        updated.append(next)
+        try commit(updated)
+    }
+
+    // Only the immediate, still-unsent successor can inherit a receipt.
+    // capturedVersion stays fixed through a chain of edits made offline.
+    private static func advance(_ next: inout FinancialMutation, after previous: FinancialMutation, version: Int64) {
+        guard previous.intent != .delete,
+              next.capturedVersion == previous.capturedVersion ||
+              next.capturedVersion == previous.expectedRowVersion else { return }
+        next.expectedRowVersion = version
+    }
+
+    func stage<Model: LocalFinancialModel>(
+        _ rows: [Model], scope: FinancialScope, aliases: [UUID: UUID], excluding excluded: Set<UUID>
+    ) throws -> Set<UUID> {
+        guard !unreadable else { throw FinancialQueueError.unreadable }
+        let groups = Dictionary(grouping: rows.filter(\.needsSync), by: \.financialID)
+        var held = excluded
+        var updated = jobs
+        for (id, models) in groups {
+            let record = FinancialRecord(scope: scope, entity: Model.financialEntity, id: id)
+            guard models.count == 1, let model = models.first else {
+                held.insert(id)
+                continue
+            }
+            // SwiftData has no user column within a shared budget. Don't
+            // adopt a different account's queued edit on account switch.
+            guard !held.contains(id), !jobs.contains(where: {
+                $0.record.scope.budget == scope.budget && $0.record.entity == record.entity && $0.record.id == id
+            }) else { continue }
+            try model.validateForSync()
+            updated.append(FinancialMutation(
+                record: record, mutationId: model.lastMutationId ?? UUID(),
+                intent: model.intent(aliases: aliases), version: model.rowVersion,
+                aliases: aliases.isEmpty ? nil : aliases
+            ))
+        }
+        if updated != jobs { try commit(updated) }
+        return held
+    }
+
+    @discardableResult
+    func send(_ job: FinancialMutation, via service: SupabaseBudgetSyncService) async throws -> Int64? {
+        guard service.financialWritesEnabled else { return nil }
+        guard let head = jobs.first(where: { $0.record == job.record }),
+              head.mutationId == job.mutationId, head.conflict == nil else { return nil }
+        if let version = head.acknowledgedVersion { return version }
+        guard head.intent != .delete || head.expectedRowVersion > 0 else {
+            throw SupabaseBudgetSyncError.unsafePendingDeletion
+        }
+
+        let receipt: SharedDataSafetyMutationResult
+        do {
+            receipt = try await service.submit(head)
+        } catch {
+            guard let reason = FinancialConflictReason(error) else { throw error }
+            if let index = jobs.firstIndex(of: head) {
+                var updated = jobs
+                updated[index].conflict = reason
+                try commit(updated)
+            }
+            return nil
+        }
+
+        guard receipt.recordId == head.record.id, receipt.deleted == (head.intent == .delete),
+              head.expectedRowVersion >= 0, head.expectedRowVersion < Int64.max,
+              receipt.rowVersion == head.expectedRowVersion + 1 else {
+            throw FinancialQueueError.invalidReceipt
+        }
+        guard let index = jobs.firstIndex(of: head) else { return nil }
+        var updated = jobs
+        if let successor = updated.indices.first(where: { $0 > index && updated[$0].record == head.record }) {
+            Self.advance(&updated[successor], after: head, version: receipt.rowVersion)
+            updated.remove(at: index)
+            try commit(updated)
+            return nil
+        }
+        // Keep the receipt until SwiftData has saved. After a crash or a
+        // failed final read we can finish locally without issuing another RPC.
+        updated[index].acknowledgedVersion = receipt.rowVersion
+        try commit(updated)
+        return receipt.rowVersion
+    }
+
+    func retire(_ receipts: [FinancialMutation]) throws {
+        guard !receipts.isEmpty else { return }
+        try commit(jobs.filter { !receipts.contains($0) })
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 
 @MainActor
 final class AddTransactionViewModel: ObservableObject {
@@ -43,6 +44,7 @@ final class AddTransactionViewModel: ObservableObject {
         let transactionCurrencyCode = transaction.currencyCode ?? CurrencyOption.usd.code
         amountText = Self.editableAmountText(
             transaction.amount,
+            minorUnits: transaction.currencyCode == nil ? nil : transaction.amountMinorUnits,
             currencyCode: transactionCurrencyCode,
             locale: locale
         )
@@ -63,6 +65,7 @@ final class AddTransactionViewModel: ObservableObject {
                 transaction.splits.map {
                     ($0.memberId, Self.editableAmountText(
                         $0.amount,
+                        minorUnits: $0.currencyCode == nil ? nil : $0.amountMinorUnits,
                         currencyCode: $0.currencyCode ?? transactionCurrencyCode,
                         locale: locale
                     ))
@@ -73,14 +76,12 @@ final class AddTransactionViewModel: ObservableObject {
     }
 
     var canSave: Bool {
-        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              parsedAmount != nil else { return false }
-        return isSplitValid
+        canSave(currencyCode: CurrencyOption.usd.code)
     }
 
     func canSave(currencyCode: String, locale: Locale = .current) -> Bool {
         guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              parsedAmount(currencyCode: currencyCode, locale: locale) != nil else { return false }
+              parsedMoney(currencyCode: currencyCode, locale: locale) != nil else { return false }
         return isSplitValid(currencyCode: currencyCode, locale: locale)
     }
 
@@ -89,13 +90,7 @@ final class AddTransactionViewModel: ObservableObject {
     }
 
     func parsedAmount(currencyCode: String, locale: Locale = .current) -> Double? {
-        guard Self.isPlainMoneyInput(amountText) else { return nil }
-        guard let money = try? Money.parse(
-            amountText,
-            currencyCode: currencyCode,
-            locale: locale
-        ), money.minorUnits > 0 else { return nil }
-        return MoneyAccounting.doubleValue(of: money)
+        parsedMoney(currencyCode: currencyCode, locale: locale).map(MoneyAccounting.doubleValue(of:))
     }
 
     func updateAmountText(_ text: String, currencyCode: String = CurrencyOption.usd.code) {
@@ -119,18 +114,11 @@ final class AddTransactionViewModel: ObservableObject {
     }
 
     func customSplitMoneyTotal(currencyCode: String, locale: Locale = .current) -> Money? {
-        guard !participants.isEmpty else { return nil }
-        var values: [Money] = []
-        for memberId in participants {
-            guard Self.isPlainMoneyInput(customAmounts[memberId] ?? "") else { return nil }
-            guard let money = try? Money.parse(
-                customAmounts[memberId] ?? "",
-                currencyCode: currencyCode,
-                locale: locale
-            ) else { return nil }
-            values.append(money)
+        guard !participants.isEmpty,
+              let shares = customShares(for: sortedParticipants, currencyCode: currencyCode, locale: locale) else {
+            return nil
         }
-        return try? MoneyAccounting.sumChecked(values, currencyCode: currencyCode).get()
+        return MoneyAccounting.sum(shares.map(\.money), currencyCode: currencyCode)
     }
 
     var isSplitValid: Bool {
@@ -139,14 +127,13 @@ final class AddTransactionViewModel: ObservableObject {
 
     func isSplitValid(currencyCode: String, locale: Locale = .current) -> Bool {
         guard isSplit, isSplittable else { return true }
-        guard !participants.isEmpty, parsedAmount(currencyCode: currencyCode, locale: locale) != nil else { return false }
-        guard let totalMoney = parsedMoney(currencyCode: currencyCode, locale: locale) else { return false }
+        guard !participants.isEmpty,
+              let totalMoney = parsedMoney(currencyCode: currencyCode, locale: locale) else { return false }
         switch splitMethod {
         case .equally:
-            return true
+            return totalMoney.minorUnits >= Int64(participants.count)
         case .custom:
-            guard let splitMoney = customSplitMoneyTotal(currencyCode: currencyCode, locale: locale) else { return false }
-            return splitMoney.currencyCode == totalMoney.currencyCode && splitMoney.minorUnits == totalMoney.minorUnits
+            return customSplitMoneyTotal(currencyCode: currencyCode, locale: locale) == totalMoney
         }
     }
 
@@ -157,30 +144,32 @@ final class AddTransactionViewModel: ObservableObject {
     func splitValidationMessage(currencyCode: String, locale: Locale = .current) -> String? {
         guard isSplit, isSplittable else { return nil }
         if participants.isEmpty { return "Select at least one member to split with." }
-        guard parsedAmount(currencyCode: currencyCode, locale: locale) != nil else { return "Enter an amount to split." }
         guard let totalMoney = parsedMoney(currencyCode: currencyCode, locale: locale) else { return "Enter an amount to split." }
-        if splitMethod == .custom {
+        switch splitMethod {
+        case .equally:
+            return totalMoney.minorUnits < Int64(participants.count) ? "Increase the amount or select fewer members." : nil
+        case .custom:
             guard let splitMoney = customSplitMoneyTotal(currencyCode: currencyCode, locale: locale) else {
-                return "Enter valid split amounts."
+                return "Enter a valid amount greater than zero for each member."
             }
-            let difference = totalMoney.minorUnits.subtractingReportingOverflow(splitMoney.minorUnits)
-            guard !difference.overflow, difference.partialValue != 0 else { return nil }
+            let difference = totalMoney.minorUnits - splitMoney.minorUnits
+            guard difference != 0 else { return nil }
             let rendered = CurrencyFormatter.amountString(
-                difference.partialValue == Int64.min ? Int64.max : abs(difference.partialValue),
+                abs(difference),
                 currencyCode: currencyCode,
                 locale: locale
             )
-            if difference.partialValue > 0 {
+            if difference > 0 {
                 return "Add \(rendered) more to match the total."
             } else {
                 return "That's \(rendered) over the total."
             }
         }
-        return nil
     }
 
     /// Resolves the final per-member shares. `payerId` receives any rounding
-    /// remainder for equal splits (or the first participant if not included).
+    /// remainder first for equal splits. If the payer is excluded, shares
+    /// receive remainder units in UUID order.
     func resolvedSplits(
         payerId: UUID,
         currencyCode: String = CurrencyOption.usd.code
@@ -193,42 +182,138 @@ final class AddTransactionViewModel: ObservableObject {
         payerId: UUID,
         currencyCode: String = CurrencyOption.usd.code
     ) -> [(memberId: UUID, money: Money)]? {
-        guard isSplit, isSplittable, let totalMoney = parsedMoney(currencyCode: currencyCode), !participants.isEmpty else { return nil }
+        guard isSplit, isSplittable, let totalMoney = parsedMoney(currencyCode: currencyCode) else { return nil }
+        return validatedShares(for: totalMoney, payerId: payerId, locale: .current)
+    }
 
-        // Stable ordering with the payer first so remainder cents land there.
-        let ids = participants.sorted { lhs, rhs in
-            if lhs == payerId { return true }
-            if rhs == payerId { return false }
-            return lhs.uuidString < rhs.uuidString
-        }
+    private typealias Share = (memberId: UUID, money: Money)
 
+    private var sortedParticipants: [UUID] {
+        participants.sorted { $0.uuidString < $1.uuidString }
+    }
+
+    private func validatedShares(for total: Money, payerId: UUID, locale: Locale) -> [Share]? {
+        let sortedIDs = sortedParticipants
+        guard let firstParticipant = sortedIDs.first else { return nil }
+        let remainderRecipient = participants.contains(payerId) ? payerId : firstParticipant
+        let ids = [remainderRecipient] + sortedIDs.filter { $0 != remainderRecipient }
+
+        let shares: [Share]
         switch splitMethod {
         case .custom:
-            let shares: [(UUID, Money)] = ids.compactMap { id in
-                guard Self.isPlainMoneyInput(customAmounts[id] ?? "") else { return nil }
-                guard let money = try? Money.parse(
-                    customAmounts[id] ?? "",
-                    currencyCode: currencyCode,
-                    locale: .current
-                ) else { return nil }
-                return (id, money)
-            }
-            guard shares.count == ids.count,
-                  let sum = try? MoneyAccounting.sumChecked(
-                      shares.map(\.1),
-                      currencyCode: currencyCode
-                  ).get(),
-                  sum.minorUnits == totalMoney.minorUnits else { return nil }
-            return shares.map { (memberId: $0.0, money: $0.1) }
-
-        case .equally:
-            guard let allocations = try? totalMoney.allocatedEqually(among: ids, payerID: payerId) else {
+            guard let custom = customShares(for: ids, currencyCode: total.currencyCode, locale: locale) else {
                 return nil
             }
-            return ids.compactMap { id in
+            shares = custom
+        case .equally:
+            guard let allocations = try? total.allocatedEqually(among: ids, payerID: remainderRecipient) else {
+                return nil
+            }
+            shares = ids.compactMap { id in
                 guard let share = allocations[id] else { return nil }
                 return (id, share)
             }
+        }
+
+        guard shares.count == ids.count,
+              shares.allSatisfy({ $0.money.minorUnits > 0 }),
+              MoneyAccounting.sum(shares.map(\.money), currencyCode: total.currencyCode) == total else {
+            return nil
+        }
+        return shares
+    }
+
+    private func customShares(for ids: [UUID], currencyCode: String, locale: Locale) -> [Share]? {
+        var shares: [Share] = []
+        for id in ids {
+            guard let text = customAmounts[id], Self.isPlainMoneyInput(text),
+                  let money = try? Money.parse(text, currencyCode: currencyCode, locale: locale),
+                  money.minorUnits > 0 else { return nil }
+            shares.append((id, money))
+        }
+        return shares
+    }
+
+    private enum SavePreparationError: LocalizedError {
+        case invalidDetails
+        case invalidSplit(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidDetails: return "Enter a title and a valid transaction amount."
+            case .invalidSplit(let message): return message
+            }
+        }
+    }
+
+    private func prepareSave(
+        payerId: UUID,
+        currencyCode: String,
+        locale: Locale
+    ) throws -> (amount: Money, shares: [Share]) {
+        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let amount = parsedMoney(currencyCode: currencyCode, locale: locale) else {
+            throw SavePreparationError.invalidDetails
+        }
+        guard isSplit, isSplittable else { return (amount, []) }
+        guard let shares = validatedShares(for: amount, payerId: payerId, locale: locale) else {
+            throw SavePreparationError.invalidSplit(
+                splitValidationMessage(currencyCode: currencyCode, locale: locale)
+                    ?? "Couldn't calculate every split share. Review the split and try again."
+            )
+        }
+        return (amount, shares)
+    }
+
+    func insertTransaction(
+        in context: ModelContext,
+        payerId: UUID,
+        createdByUserId: UUID?,
+        ownerUserId: String,
+        currencyCode: String,
+        locale: Locale = .current
+    ) throws -> Transaction {
+        let prepared = try prepareSave(payerId: payerId, currencyCode: currencyCode, locale: locale)
+        let transaction = buildTransaction(
+            payerId: payerId,
+            createdByUserId: createdByUserId,
+            money: prepared.amount,
+            date: date
+        )
+        transaction.ownerUserId = ownerUserId
+        context.insert(transaction)
+        transaction.splits = insertSplits(prepared.shares, in: context)
+        return transaction
+    }
+
+    func updateTransaction(
+        _ transaction: Transaction,
+        in context: ModelContext,
+        payerId: UUID,
+        ownerUserId: String,
+        currencyCode: String,
+        locale: Locale = .current
+    ) throws {
+        let prepared = try prepareSave(payerId: payerId, currencyCode: currencyCode, locale: locale)
+        applyChanges(to: transaction, payerId: payerId, money: prepared.amount)
+        transaction.ownerUserId = ownerUserId
+        let previousSplits = transaction.splits
+        transaction.splits = insertSplits(prepared.shares, in: context)
+        for split in previousSplits {
+            context.delete(split)
+        }
+    }
+
+    private func insertSplits(_ shares: [Share], in context: ModelContext) -> [TransactionSplit] {
+        shares.map { share in
+            let split = TransactionSplit(
+                memberId: share.memberId,
+                amount: MoneyAccounting.doubleValue(of: share.money),
+                amountMinorUnits: share.money.minorUnits,
+                currencyCode: share.money.currencyCode
+            )
+            context.insert(split)
+            return split
         }
     }
 
@@ -238,20 +323,29 @@ final class AddTransactionViewModel: ObservableObject {
         currencyCode: String = CurrencyOption.usd.code,
         date: Date? = nil
     ) -> Transaction? {
-        guard let money = parsedMoney(currencyCode: currencyCode) else { return nil }
-        let amount = MoneyAccounting.doubleValue(of: money)
+        guard let prepared = try? prepareSave(payerId: member.id, currencyCode: currencyCode, locale: .current) else {
+            return nil
+        }
+        return buildTransaction(
+            payerId: member.id,
+            createdByUserId: createdByUserId,
+            money: prepared.amount,
+            date: date ?? self.date
+        )
+    }
 
+    private func buildTransaction(payerId: UUID, createdByUserId: UUID?, money: Money, date: Date) -> Transaction {
         let transaction = Transaction(
             title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-            amount: amount,
+            amount: MoneyAccounting.doubleValue(of: money),
             amountMinorUnits: money.minorUnits,
             currencyCode: money.currencyCode,
             type: type,
             category: category,
             paymentMethod: paymentMethod,
-            createdByMemberId: member.id,
+            createdByMemberId: payerId,
             createdByUserId: createdByUserId,
-            date: date ?? self.date,
+            date: date,
             recurrenceRule: recurrenceRule
         )
         transaction.needsSync = true
@@ -263,16 +357,21 @@ final class AddTransactionViewModel: ObservableObject {
         paidBy member: BudgetMember,
         currencyCode: String = CurrencyOption.usd.code
     ) {
-        guard let money = parsedMoney(currencyCode: currencyCode) else { return }
-        let amount = MoneyAccounting.doubleValue(of: money)
+        guard let prepared = try? prepareSave(payerId: member.id, currencyCode: currencyCode, locale: .current) else {
+            return
+        }
+        applyChanges(to: transaction, payerId: member.id, money: prepared.amount)
+    }
+
+    private func applyChanges(to transaction: Transaction, payerId: UUID, money: Money) {
         transaction.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        transaction.amount = amount
+        transaction.amount = MoneyAccounting.doubleValue(of: money)
         transaction.amountMinorUnits = money.minorUnits
         transaction.currencyCode = money.currencyCode
         transaction.type = type
         transaction.category = category
         transaction.paymentMethod = paymentMethod
-        transaction.createdByMemberId = member.id
+        transaction.createdByMemberId = payerId
         transaction.date = date
         transaction.recurrenceRule = recurrenceRule
         transaction.needsSync = true
@@ -301,16 +400,17 @@ final class AddTransactionViewModel: ObservableObject {
     }
 
     private func parsedMoney(currencyCode: String, locale: Locale = .current) -> Money? {
-        guard Self.isPlainMoneyInput(amountText) else { return nil }
-        return try? Money.parse(
+        guard Self.isPlainMoneyInput(amountText), let money = try? Money.parse(
             amountText,
             currencyCode: currencyCode,
             locale: locale
-        )
+        ), money.minorUnits > 0 else { return nil }
+        return money
     }
 
     private static func editableAmountText(
         _ amount: Double,
+        minorUnits: Int64?,
         currencyCode: String,
         locale: Locale
     ) -> String {
@@ -321,7 +421,17 @@ final class AddTransactionViewModel: ObservableObject {
         let fractionDigits = (try? CurrencyMetadata(code: currencyCode))?.fractionDigits ?? 2
         formatter.minimumFractionDigits = fractionDigits
         formatter.maximumFractionDigits = fractionDigits
-        return formatter.string(from: NSNumber(value: amount)) ?? String(amount)
+        let number: NSNumber
+        if let minorUnits {
+            number = NSDecimalNumber(
+                mantissa: minorUnits.magnitude,
+                exponent: -Int16(fractionDigits),
+                isNegative: minorUnits < 0
+            )
+        } else {
+            number = NSNumber(value: amount)
+        }
+        return formatter.string(from: number) ?? number.stringValue
     }
 
     private func ensureCategoryMatchesType() {

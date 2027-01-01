@@ -15,8 +15,15 @@ struct CloudBudgetSyncSummary {
     /// state without issuing extra fetches afterwards.
     var settings: BudgetSettings?
     var members: [BudgetMember] = []
+    var deferredFinancialWrites = false
+    var hasFinancialConflicts = false
+    var ambiguousFinancialRows = false
 
     var message: String {
+        if hasFinancialConflicts || ambiguousFinancialRows {
+            return "Cloud data refreshed. Some local changes still need review."
+        }
+        if deferredFinancialWrites { return SharedDataSafetyGate.readOnlyMessage }
         let settingsText = syncedSettings ? "settings, " : ""
         let memberCount = max(pushedMembers, pulledMembers)
         let transactionCount = max(pushedTransactions, pulledTransactions)
@@ -104,7 +111,7 @@ private struct SharedDataSafetyMutationParameters<Payload: Encodable>: Encodable
 
 private struct EmptySharedDataSafetyPayload: Encodable {}
 
-struct TransactionMutationPayload: Encodable {
+struct TransactionMutationPayload: Codable, Equatable {
     let title: String
     let amount: Decimal
     let amountMinorUnits: Int64?
@@ -117,8 +124,17 @@ struct TransactionMutationPayload: Encodable {
     let occurredOn: String
     let createdAt: String
     let recurrenceRule: String?
-    let splits: [TransactionMutationSplitPayload]
-    let splitsMinorUnits: [CloudTransactionSplitMoneyRow]?
+    private(set) var splits: [TransactionMutationSplitPayload]
+    private(set) var splitsMinorUnits: [CloudTransactionSplitMoneyRow]?
+
+    // SwiftData relationships are unordered. Normalize only for local
+    // comparison, never change the order of an idempotent retry's payload.
+    var comparable: Self {
+        var copy = self
+        copy.splits.sort { $0.id.uuidString < $1.id.uuidString }
+        copy.splitsMinorUnits?.sort { $0.id.uuidString < $1.id.uuidString }
+        return copy
+    }
 
     enum CodingKeys: String, CodingKey {
         case title, amount, type, category, splits
@@ -186,7 +202,7 @@ struct TransactionMutationPayload: Encodable {
 /// precision beyond a cent. Encoding a Swift `Double` can expose its binary
 /// approximation (for example, 22.58 as 22.580000000000002), so mutation
 /// payloads use `Decimal` even while local legacy models still store `Double`.
-struct TransactionMutationSplitPayload: Encodable {
+struct TransactionMutationSplitPayload: Codable, Equatable {
     let id: UUID
     let memberId: UUID
     let amount: Decimal
@@ -198,7 +214,7 @@ struct TransactionMutationSplitPayload: Encodable {
     }
 }
 
-struct SettlementMutationPayload: Encodable {
+struct SettlementMutationPayload: Codable, Equatable {
     let fromMemberId: UUID
     let toMemberId: UUID
     let amount: Decimal
@@ -351,6 +367,7 @@ enum SupabaseBudgetSyncError: LocalizedError {
     case mutationRecordNotFound
     case invalidMemberReference
     case memberReferenceForbidden
+    case financialWriteForbidden
     case unsafePendingDeletion
 
     var errorDescription: String? {
@@ -383,6 +400,8 @@ enum SupabaseBudgetSyncError: LocalizedError {
             return "This shared record no longer exists. Refresh before trying again."
         case .invalidMemberReference:
             return "This change refers to an invalid household member. Refresh and try again."
+        case .financialWriteForbidden:
+            return "This account cannot change this shared record."
         case .memberReferenceForbidden:
             return "This change refers to a member outside the active household. Refresh and try again."
         case .unsafePendingDeletion:
@@ -1072,10 +1091,10 @@ struct CloudTransactionRow: Codable {
                 && split.amount == row.amount
         }
         guard legacyMatches, rolloutEnabled else { return legacyMatches }
-        guard let splitsMinorUnits,
-              splitsMinorUnits.count == existing.count else {
-            return false
+        guard let splitsMinorUnits else {
+            return existing.allSatisfy { $0.amountMinorUnits == nil && $0.currencyCode == nil }
         }
+        guard splitsMinorUnits.count == existing.count else { return false }
         let exactByID = Dictionary(
             splitsMinorUnits.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
@@ -1390,16 +1409,32 @@ struct CloudSettlementRow: Codable {
 // the app's main ModelContext, which is not thread-safe.
 @MainActor
 final class SupabaseBudgetSyncService {
-    private let client: SupabaseClient
+    struct SyncTransport {
+        let writesEnabled: Bool
+        let transactions: @MainActor (UUID) async throws -> [CloudTransactionRow]
+        let settlements: @MainActor (UUID) async throws -> [CloudSettlementRow]
+        let members: @MainActor (UUID) async throws -> [BudgetMember]
+        let submit: @MainActor (FinancialMutation) async throws -> SharedDataSafetyMutationResult
+    }
+
+    private let transport: SyncTransport?
+    private let providedClient: SupabaseClient?
+    private var client: SupabaseClient { providedClient ?? SupabaseClientProvider.shared }
+    var financialWritesEnabled: Bool { transport?.writesEnabled ?? SharedDataSafetyGate.isEnabled }
+
     /// Users whose personal budget row was already ensured this launch.
     private var ensuredPersonalBudgetUserIds: Set<UUID> = []
     /// Scope keys whose member profile repair already ran this launch.
     private var repairedProfileScopeKeys: Set<String> = []
-    /// Older deployments do not have the date-only compatibility columns.
-    /// Once PostgREST reports them missing, use legacy payloads for this run.
 
     init(client: SupabaseClient = SupabaseClientProvider.shared) {
-        self.client = client
+        providedClient = client
+        transport = nil
+    }
+
+    init(transport: SyncTransport) {
+        providedClient = nil
+        self.transport = transport
     }
 
     @discardableResult
@@ -1440,34 +1475,162 @@ final class SupabaseBudgetSyncService {
         userEmail: String? = nil,
         budgetScopeId: String? = nil,
         pendingDeletedTransactionIDs: Set<UUID> = [],
-        pendingDeletedSettlementIDs: Set<UUID> = []
+        pendingDeletedSettlementIDs: Set<UUID> = [],
+        outbox: FinancialOutbox? = nil
     ) async throws -> CloudBudgetSyncSummary {
-        guard let userId = UUID(uuidString: userScopeId) else {
+        guard let userId = UUID(uuidString: userScopeId),
+              let budgetId = UUID(uuidString: budgetScopeId ?? userScopeId) else {
             throw SupabaseBudgetSyncError.missingUser
         }
-        let budgetId = UUID(uuidString: budgetScopeId ?? userScopeId) ?? userId
-        let normalizedMembers = BudgetMember.deduplicatedForBudget(members)
-        let dirtyTransactions = transactions.filter(\.needsSync)
-        let dirtySettlements = settlements.filter(\.needsSync)
+        let scope = FinancialScope(userScopeId, budgetScopeId)
+        let journal = outbox ?? FinancialOutbox(defaults: .standard)
+        guard !journal.unreadable else { throw FinancialQueueError.unreadable }
+        let metadata: SyncMetadata
+        if transport != nil {
+            metadata = SyncMetadata(settings: settings, pushedSettings: false, pushedMembers: 0, aliases: [:], validIDs: [])
+        } else {
+            metadata = try await syncMetadata(
+                settings: settings, shouldPushSettings: shouldPushSettings,
+                members: members, shouldPushMembers: shouldPushMembers,
+                userId: userId, userEmail: userEmail, budgetId: budgetId
+            )
+        }
 
-        // A passive pull used to revalidate every historical row and every
-        // split on the main actor. On a larger budget that work could land
-        // while the keyboard was active and visibly stall transaction entry.
-        // Only rows that can be uploaded in this pass need local validation;
-        // pulled cloud rows are validated separately below.
+        // The caller's arrays can predate this retry or contain deleted
+        // objects. Capture only current, unambiguous edits. No pulled version
+        // can turn a local insert into an update.
+        var pushedTransactions = Set<UUID>()
+        var pushedSettlements = Set<UUID>()
+        if financialWritesEnabled {
+            let local = try ScopedFinancialRows(in: context, budget: scope.budget)
+            let heldTransactions = try journal.stage(
+                local.transactions, scope: scope, aliases: metadata.aliases, excluding: pendingDeletedTransactionIDs
+            )
+            let heldSettlements = try journal.stage(
+                local.settlements, scope: scope, aliases: metadata.aliases, excluding: pendingDeletedSettlementIDs
+            )
+            for job in journal.jobs where job.record.scope == scope {
+                let held = job.record.entity == .transaction ? heldTransactions : heldSettlements
+                guard !held.contains(job.record.id) else { continue }
+                try Task.checkCancellation()
+                if try await journal.send(job, via: self) != nil, job.intent != .delete {
+                    switch job.record.entity {
+                    case .transaction: pushedTransactions.insert(job.record.id)
+                    case .settlement: pushedSettlements.insert(job.record.id)
+                    }
+                }
+            }
+        }
+
+        let pulledTransactions: [CloudTransactionRow]
+        let pulledSettlements: [CloudSettlementRow]
+        let pulledMembers: [BudgetMember]
+        if let transport {
+            pulledTransactions = try await transport.transactions(budgetId)
+            pulledSettlements = try await transport.settlements(budgetId)
+            pulledMembers = try await transport.members(budgetId)
+        } else {
+            pulledTransactions = try await fetchAllTransactionRows(budgetId: budgetId)
+            pulledSettlements = try await fetchAllSettlementRows(budgetId: budgetId)
+            pulledMembers = try await fetchMembers(userScopeId: userScopeId, budgetScopeId: budgetId.uuidString)
+        }
+        guard pulledTransactions.allSatisfy({ $0.budgetId == budgetId }),
+              pulledSettlements.allSatisfy({ $0.budgetId == budgetId }) else {
+            throw SupabaseBudgetSyncError.incompleteCloudPage
+        }
+        try pulledTransactions.forEach { try $0.validateDates() }
+        try pulledSettlements.forEach { try $0.validateDate() }
+        try Task.checkCancellation()
+
+        // No suspension or remote work below this point. Include edits and
+        // deletes queued while the reads were in flight in the merge guards.
+        let local = try ScopedFinancialRows(in: context, budget: scope.budget)
+        var protectedTransactions = pendingDeletedTransactionIDs
+        var protectedSettlements = pendingDeletedSettlementIDs
+        var completed: [FinancialMutation] = []
+        for job in journal.jobs where job.record.scope == scope {
+            if let version = job.acknowledgedVersion {
+                let dirty = local.models(for: job.record).filter(\.needsSync)
+                if dirty.count <= 1 {
+                    if let model = dirty.first, job.owns(model) {
+                        model.rowVersion = version
+                        model.lastMutationId = job.mutationId
+                        model.needsSync = false
+                    }
+                    completed.append(job)
+                    if job.intent != .delete { continue }
+                }
+            }
+            switch job.record.entity {
+            case .transaction: protectedTransactions.insert(job.record.id)
+            case .settlement: protectedSettlements.insert(job.record.id)
+            }
+        }
+        let deferred = Self.shouldDeferFinancialWrites(
+            transactions: local.transactions, settlements: local.settlements, gateEnabled: financialWritesEnabled
+        ) || (!financialWritesEnabled && journal.jobs.contains { $0.record.scope == scope })
+        let ambiguous = Self.hasAmbiguousChanges(local.transactions) || Self.hasAmbiguousChanges(local.settlements)
+        pruneLocalRowsMissingFromCloud(
+            localTransactions: local.transactions, localSettlements: local.settlements,
+            pulledTransactions: pulledTransactions, pulledSettlements: pulledSettlements,
+            pushedTransactionIDs: pushedTransactions, pushedSettlementIDs: pushedSettlements,
+            pendingDeletedTransactionIDs: protectedTransactions, pendingDeletedSettlementIDs: protectedSettlements,
+            in: context
+        )
+        merge(
+            pulledTransactions, into: context, existing: local.transactions,
+            ownerUserId: scope.budget, memberAliases: metadata.aliases, validMemberIds: metadata.validIDs,
+            pendingDeletedIDs: protectedTransactions
+        )
+        merge(
+            pulledSettlements, into: context, existing: local.settlements,
+            ownerUserId: scope.budget, memberAliases: metadata.aliases, pendingDeletedIDs: protectedSettlements
+        )
+        try context.save()
+        try journal.retire(completed)
+        journal.observe(
+            scope: scope, transactions: pulledTransactions, settlements: pulledSettlements,
+            aliases: metadata.aliases, validMemberIds: metadata.validIDs
+        )
+        return CloudBudgetSyncSummary(
+            syncedSettings: true,
+            pushedSettings: metadata.pushedSettings,
+            pushedMembers: metadata.pushedMembers,
+            pulledMembers: pulledMembers.count,
+            pushedTransactions: pushedTransactions.count,
+            pulledTransactions: pulledTransactions.count,
+            pushedSettlements: pushedSettlements.count,
+            pulledSettlements: pulledSettlements.count,
+            settings: metadata.settings,
+            members: pulledMembers,
+            deferredFinancialWrites: deferred,
+            hasFinancialConflicts: !journal.conflicts(in: scope).isEmpty,
+            ambiguousFinancialRows: ambiguous
+        )
+    }
+
+    private static func hasAmbiguousChanges<Model: LocalFinancialModel>(_ models: [Model]) -> Bool {
+        var ids = Set<UUID>()
+        return models.contains { $0.needsSync && !ids.insert($0.financialID).inserted }
+    }
+
+    private struct SyncMetadata {
+        let settings: BudgetSettings?
+        let pushedSettings: Bool
+        let pushedMembers: Int
+        let aliases: [UUID: UUID]
+        let validIDs: Set<UUID>
+    }
+
+    private func syncMetadata(
+        settings: BudgetSettings, shouldPushSettings: Bool, members: [BudgetMember], shouldPushMembers: Bool,
+        userId: UUID, userEmail: String?, budgetId: UUID
+    ) async throws -> SyncMetadata {
+        let userScopeId = userId.uuidString
+        let normalizedMembers = BudgetMember.deduplicatedForBudget(members)
         if shouldPushMembers {
             try normalizedMembers.forEach { try $0.validateForSync() }
         }
-        try dirtyTransactions.forEach { try $0.validateForSync() }
-        try dirtySettlements.forEach { try $0.validateForSync() }
-
-        // Persist IDs before the first network attempt. A legacy dirty row
-        // must not receive a new id after a crash between pull and RPC.
-        if Self.prepareMutationIDs(transactions: dirtyTransactions, settlements: dirtySettlements) {
-            try context.save()
-        }
-        let financialWritesEnabled = SharedDataSafetyGate.isEnabled
-
         try await ensurePersonalBudget(userId: userId)
         if let userEmail {
             try await repairMemberProfileIfNeeded(
@@ -1507,40 +1670,6 @@ final class SupabaseBudgetSyncService {
             budgetId: budgetId,
             signedInMemberIds: signedInMemberIds
         ) : []
-        let cloudTransactions = try await fetchAllTransactionRows(budgetId: budgetId)
-        let cloudSettlements = try await fetchAllSettlementRows(budgetId: budgetId)
-        try cloudTransactions.forEach { try $0.validateDates() }
-        try cloudSettlements.forEach { try $0.validateDate() }
-        let cloudTransactionsByID = Dictionary(cloudTransactions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let cloudSettlementsByID = Dictionary(cloudSettlements.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let transactionRows = Self.uniqueRows(dirtyTransactions
-            .map {
-                CloudTransactionRow(
-                    transaction: $0,
-                    userId: userId,
-                    budgetId: budgetId,
-                    existingUserId: cloudTransactionsByID[$0.id]?.userId,
-                    memberAliases: memberAliases,
-                    validMemberIds: validMemberIds
-                )
-            },
-            by: \.id
-        )
-        let pushedTransactionIDs = financialWritesEnabled ? Set(transactionRows.map(\.id)) : []
-        let settlementRows = Self.uniqueRows(dirtySettlements
-            .map {
-                CloudSettlementRow(
-                    settlement: $0,
-                    userId: userId,
-                    budgetId: budgetId,
-                    existingUserId: cloudSettlementsByID[$0.id]?.userId,
-                    memberAliases: memberAliases
-                )
-            },
-            by: \.id
-        )
-        let pushedSettlementIDs = financialWritesEnabled ? Set(settlementRows.map(\.id)) : []
-
         let didPushSettings = existingSettings == nil || shouldPushSettings
         if didPushSettings {
             try await client
@@ -1556,98 +1685,47 @@ final class SupabaseBudgetSyncService {
                 .execute()
         }
 
-        if financialWritesEnabled {
-          for transaction in dirtyTransactions {
-            if transaction.rowVersion == nil {
-                transaction.rowVersion = cloudTransactionsByID[transaction.id]?.rowVersion
-            }
-            let mutationId = transaction.lastMutationId ?? UUID()
-            let operation = cloudTransactionsByID[transaction.id] == nil ? "insert" : "update"
-            let result = try await mutateTransaction(
-                transaction,
-                operation: operation,
-                userScopeId: userScopeId,
-                budgetScopeId: budgetId.uuidString,
-                mutationId: mutationId,
-                memberAliases: memberAliases
-            )
-            transaction.rowVersion = result.rowVersion
-            transaction.lastMutationId = mutationId
-            transaction.needsSync = false
-          }
+        return SyncMetadata(
+            settings: didPushSettings ? settings : existingSettings, pushedSettings: didPushSettings,
+            pushedMembers: memberRows.count, aliases: memberAliases, validIDs: validMemberIds
+        )
+    }
 
-          for settlement in dirtySettlements {
-            if settlement.rowVersion == nil {
-                settlement.rowVersion = cloudSettlementsByID[settlement.id]?.rowVersion
-            }
-            let mutationId = settlement.lastMutationId ?? UUID()
-            let operation = cloudSettlementsByID[settlement.id] == nil ? "insert" : "update"
-            let result = try await mutateSettlement(
-                settlement,
-                operation: operation,
-                userScopeId: userScopeId,
-                budgetScopeId: budgetId.uuidString,
-                mutationId: mutationId,
-                memberAliases: memberAliases
-            )
-            settlement.rowVersion = result.rowVersion
-            settlement.lastMutationId = mutationId
-            settlement.needsSync = false
-          }
+    func submit(_ job: FinancialMutation) async throws -> SharedDataSafetyMutationResult {
+        guard financialWritesEnabled else { throw SupabaseBudgetSyncError.sharedDataSafetyDisabled }
+        let record = job.record
+        guard UUID(uuidString: record.scope.user) != nil, UUID(uuidString: record.scope.budget) != nil else {
+            throw SupabaseBudgetSyncError.missingUser
         }
-
-        // The rows just written are the authoritative values for this pass.
-        // Reconcile them into the initial pull instead of issuing two more
-        // full-table reads after every sync.
-        let pulledTransactions: [CloudTransactionRow] = !financialWritesEnabled || transactionRows.isEmpty
-            ? cloudTransactions
-            : try await fetchAllTransactionRows(budgetId: budgetId)
-        let pulledSettlements: [CloudSettlementRow] = !financialWritesEnabled || settlementRows.isEmpty
-            ? cloudSettlements
-            : try await fetchAllSettlementRows(budgetId: budgetId)
-
-        pruneLocalRowsMissingFromCloud(
-            localTransactions: transactions,
-            localSettlements: settlements,
-            pulledTransactions: pulledTransactions,
-            pulledSettlements: pulledSettlements,
-            pushedTransactionIDs: pushedTransactionIDs,
-            pushedSettlementIDs: pushedSettlementIDs,
-            pendingDeletedTransactionIDs: pendingDeletedTransactionIDs,
-            pendingDeletedSettlementIDs: pendingDeletedSettlementIDs,
-            in: context
-        )
-        merge(
-            pulledTransactions,
-            into: context,
-            existing: transactions,
-            ownerUserId: budgetId.uuidString,
-            memberAliases: memberAliases,
-            validMemberIds: validMemberIds,
-            pendingDeletedIDs: pendingDeletedTransactionIDs
-        )
-        merge(
-            pulledSettlements,
-            into: context,
-            existing: settlements,
-            ownerUserId: budgetId.uuidString,
-            memberAliases: memberAliases,
-            pendingDeletedIDs: pendingDeletedSettlementIDs
-        )
-        let pulledMembers = try await fetchMembers(userScopeId: userScopeId, budgetScopeId: budgetId.uuidString)
-
-        return CloudBudgetSyncSummary(
-            syncedSettings: true,
-            pushedSettings: didPushSettings,
-            pushedMembers: memberRows.count,
-            pulledMembers: pulledMembers.count,
-            pushedTransactions: financialWritesEnabled ? transactionRows.count : 0,
-            pulledTransactions: pulledTransactions.count,
-            pushedSettlements: financialWritesEnabled ? settlementRows.count : 0,
-            pulledSettlements: pulledSettlements.count,
-            settings: didPushSettings ? settings : existingSettings,
-            members: pulledMembers
-        )
+        if let transport {
+            do { return try await transport.submit(job) }
+            catch { throw Self.mapMutationError(error) }
+        }
+        let operation = job.expectedRowVersion == 0 ? "insert" : "update"
+        switch (record.entity, job.intent) {
+        case (.transaction, .transaction(let payload)):
+            return try await mutateTransaction(
+                id: record.id, expectedRowVersion: job.expectedRowVersion, payload: payload, operation: operation,
+                userScopeId: record.scope.user, budgetScopeId: record.scope.budget, mutationId: job.mutationId
+            )
+        case (.settlement, .settlement(let payload)):
+            return try await mutateSettlement(
+                id: record.id, expectedRowVersion: job.expectedRowVersion, payload: payload, operation: operation,
+                userScopeId: record.scope.user, budgetScopeId: record.scope.budget, mutationId: job.mutationId
+            )
+        case (.transaction, .delete):
+            return try await deleteTransactionSafely(
+                id: record.id, expectedRowVersion: job.expectedRowVersion,
+                userScopeId: record.scope.user, budgetScopeId: record.scope.budget, mutationId: job.mutationId
+            )
+        case (.settlement, .delete):
+            return try await deleteSettlementSafely(
+                id: record.id, expectedRowVersion: job.expectedRowVersion,
+                userScopeId: record.scope.user, budgetScopeId: record.scope.budget, mutationId: job.mutationId
+            )
+        default:
+            throw FinancialQueueError.unreadable
+        }
     }
 
     static let cloudPageSize = 1000
@@ -2384,6 +2462,7 @@ final class SupabaseBudgetSyncService {
     }
 
     private static func mapMutationError(_ error: Error) -> Error {
+        if error is URLError || error is CancellationError || error is SupabaseBudgetSyncError { return error }
         let message = error.localizedDescription.lowercased()
         if message.contains("budget_transactions_positive_cent_amount") ||
             message.contains("budget_transactions_valid_splits") {
@@ -2404,7 +2483,15 @@ final class SupabaseBudgetSyncService {
         if message.contains("member_reference_forbidden") {
             return SupabaseBudgetSyncError.memberReferenceForbidden
         }
-        if message.contains("changed on another device") {
+        if (error as? PostgrestError)?.code == "42501",
+           message.contains("the caller is not an active household member.") ||
+           message.contains("only the authenticated creator or household owner can mutate this") {
+            return SupabaseBudgetSyncError.financialWriteForbidden
+        }
+        if (error as? PostgrestError)?.code == "PT409" ||
+            message.contains("changed on another device") ||
+            message.contains("the transaction already exists") ||
+            message.contains("the settlement already exists") {
             return SupabaseBudgetSyncError.sharedDataMutationConflict
         }
         return error
@@ -2816,6 +2903,48 @@ final class SupabaseBudgetSyncService {
                 message.contains("does not exist"))
     }
 
+    // Only a reviewed chain may release dirty rows for replacement. Limit
+    // the merge to that one identity, including the missing-remote case.
+    func acceptRemote(
+        _ remote: ReviewedRemoteState, record: FinancialRecord, rows: ScopedFinancialRows, in context: ModelContext,
+        aliases: [UUID: UUID], validMemberIds: Set<UUID>
+    ) {
+        for model in rows.models(for: record) { model.needsSync = false }
+        switch remote {
+        case .transaction(let row):
+            merge([row], into: context, existing: rows.transactions.filter { $0.id == record.id },
+                  ownerUserId: record.scope.budget, memberAliases: aliases, validMemberIds: validMemberIds)
+        case .settlement(let row):
+            merge([row], into: context, existing: rows.settlements.filter { $0.id == record.id },
+                  ownerUserId: record.scope.budget, memberAliases: aliases)
+        case .missing:
+            switch record.entity {
+            case .transaction:
+                for row in rows.transactions where row.id == record.id { context.delete(row) }
+            case .settlement:
+                for row in rows.settlements where row.id == record.id { context.delete(row) }
+            }
+        }
+    }
+
+    // A clean copy is replaceable. Multiple pending copies have no reliable
+    // ordering in SwiftData, so preserve every one and hold that ID for review.
+    private func mergeCandidates<Model: LocalFinancialModel>(
+        _ models: [Model], protected: Set<UUID>, in context: ModelContext
+    ) -> [UUID: Model] {
+        var result: [UUID: Model] = [:]
+        for (id, group) in Dictionary(grouping: models.filter { !$0.isDeleted }, by: \.financialID) {
+            let dirty = group.filter(\.needsSync)
+            let keeper = dirty.first ?? group.max { ($0.rowVersion ?? 0) < ($1.rowVersion ?? 0) }
+            guard let keeper else { continue }
+            for model in group where model !== keeper && !model.needsSync {
+                context.delete(model)
+            }
+            if !protected.contains(id) { result[id] = keeper }
+        }
+        return result
+    }
+
     private func merge(
         _ rows: [CloudTransactionRow],
         into context: ModelContext,
@@ -2825,61 +2954,21 @@ final class SupabaseBudgetSyncService {
         validMemberIds: Set<UUID> = [],
         pendingDeletedIDs: Set<UUID> = []
     ) {
-        // Keep the first row per id and delete any duplicates, healing stores
-        // that accumulated duplicate rows before ids were deduplicated on sync.
-        var existingById: [UUID: Transaction] = [:]
-        for transaction in transactions {
-            if existingById[transaction.id] == nil {
-                existingById[transaction.id] = transaction
-            } else {
-                context.delete(transaction)
-            }
-        }
-
-        for row in rows {
-            guard !pendingDeletedIDs.contains(row.id) else { continue }
-            // Only touch the store when the cloud row actually differs from
-            // the local one. Unconditional writes here used to dirty every
-            // transaction (and delete/reinsert every split) on each sync
-            // cycle, forcing a full UI re-render every 20 seconds.
+        let existingById = mergeCandidates(transactions, protected: pendingDeletedIDs, in: context)
+        for row in Self.uniqueRows(rows, by: \.id) where !pendingDeletedIDs.contains(row.id) {
             if let transaction = existingById[row.id] {
-                let fieldsMatch = row.matches(
-                    transaction,
-                    ownerUserId: ownerUserId,
-                    memberAliases: memberAliases,
-                    validMemberIds: validMemberIds
-                )
-                let splitsMatch = row.splitsMatch(transaction, memberAliases: memberAliases)
-
-                // A queued save can dirty this model while the full sync is
-                // suspended on the network. In that case `row` is the older
-                // payload captured by this sync. Preserve the newer local
-                // values so the serialized save that follows can upload them.
-                if transaction.needsSync && (!fieldsMatch || !splitsMatch) {
-                    continue
+                guard !transaction.needsSync, (row.rowVersion ?? 0) >= (transaction.rowVersion ?? 0) else { continue }
+                if !row.matches(transaction, ownerUserId: ownerUserId, memberAliases: memberAliases,
+                                validMemberIds: validMemberIds) {
+                    row.apply(to: transaction, ownerUserId: ownerUserId, memberAliases: memberAliases,
+                              validMemberIds: validMemberIds)
                 }
-
-                if !fieldsMatch {
-                    row.apply(
-                        to: transaction,
-                        ownerUserId: ownerUserId,
-                        memberAliases: memberAliases,
-                        validMemberIds: validMemberIds
-                    )
-                }
-
-                if !splitsMatch {
+                if !row.splitsMatch(transaction, memberAliases: memberAliases) {
                     rebuildSplits(for: transaction, from: row, memberAliases: memberAliases, in: context)
-                }
-
-                if transaction.needsSync {
-                    transaction.needsSync = false
                 }
             } else {
                 let transaction = row.makeTransaction(
-                    ownerUserId: ownerUserId,
-                    memberAliases: memberAliases,
-                    validMemberIds: validMemberIds
+                    ownerUserId: ownerUserId, memberAliases: memberAliases, validMemberIds: validMemberIds
                 )
                 context.insert(transaction)
                 rebuildSplits(for: transaction, from: row, memberAliases: memberAliases, in: context)
@@ -2894,20 +2983,36 @@ final class SupabaseBudgetSyncService {
         in context: ModelContext,
         rolloutEnabled: Bool = MoneyServerBridgeRollout.isEnabled
     ) {
+        // Reuse surviving children. An alias-only refresh must not erase
+        // exact values when the money bridge is off.
+        var existing: [UUID: TransactionSplit] = [:]
         for split in Array(transaction.splits) {
-            context.delete(split)
+            if existing[split.id] == nil {
+                existing[split.id] = split
+            } else {
+                context.delete(split)
+            }
         }
-
         let exactByID = Dictionary(
             (row.splitsMinorUnits ?? []).map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        for splitRow in row.splits where splitRow.amount > 0 {
+        for splitRow in Self.uniqueRows(row.splits, by: \.id) where splitRow.amount > 0 {
             let exact = rolloutEnabled ? exactByID[splitRow.id] : nil
+            let member = CloudTransactionRow.resolvedMemberId(splitRow.memberId, aliases: memberAliases)
+            if let split = existing.removeValue(forKey: splitRow.id) {
+                if rolloutEnabled || split.amount != splitRow.amount {
+                    split.amountMinorUnits = exact?.amountMinorUnits
+                    split.currencyCode = exact?.currencyCode
+                }
+                split.memberId = member
+                split.amount = splitRow.amount
+                continue
+            }
             context.insert(
                 TransactionSplit(
                     id: splitRow.id,
-                    memberId: CloudTransactionRow.resolvedMemberId(splitRow.memberId, aliases: memberAliases),
+                    memberId: member,
                     amount: splitRow.amount,
                     amountMinorUnits: exact?.amountMinorUnits,
                     currencyCode: exact?.currencyCode,
@@ -2915,6 +3020,7 @@ final class SupabaseBudgetSyncService {
                 )
             )
         }
+        for removed in existing.values { context.delete(removed) }
     }
 
     private func pruneLocalRowsMissingFromCloud(
@@ -2959,37 +3065,12 @@ final class SupabaseBudgetSyncService {
         memberAliases: [UUID: UUID] = [:],
         pendingDeletedIDs: Set<UUID> = []
     ) {
-        // Keep the first row per id and delete any duplicates (see transaction
-        // merge above).
-        var existingById: [UUID: Settlement] = [:]
-        for settlement in settlements {
-            if existingById[settlement.id] == nil {
-                existingById[settlement.id] = settlement
-            } else {
-                context.delete(settlement)
-            }
-        }
-
-        for row in rows {
-            guard !pendingDeletedIDs.contains(row.id) else { continue }
+        let existingById = mergeCandidates(settlements, protected: pendingDeletedIDs, in: context)
+        for row in Self.uniqueRows(rows, by: \.id) where !pendingDeletedIDs.contains(row.id) {
             if let settlement = existingById[row.id] {
-                let fieldsMatch = row.matches(
-                    settlement,
-                    ownerUserId: ownerUserId,
-                    memberAliases: memberAliases
-                )
-
-                // See the transaction merge above: never overwrite a newer
-                // dirty edit with the older payload from an in-flight sync.
-                if settlement.needsSync && !fieldsMatch {
-                    continue
-                }
-
-                if !fieldsMatch {
+                guard !settlement.needsSync, (row.rowVersion ?? 0) >= (settlement.rowVersion ?? 0) else { continue }
+                if !row.matches(settlement, ownerUserId: ownerUserId, memberAliases: memberAliases) {
                     row.apply(to: settlement, ownerUserId: ownerUserId, memberAliases: memberAliases)
-                }
-                if settlement.needsSync {
-                    settlement.needsSync = false
                 }
             } else {
                 context.insert(row.makeSettlement(ownerUserId: ownerUserId, memberAliases: memberAliases))

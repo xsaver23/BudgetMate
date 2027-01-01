@@ -278,6 +278,31 @@ struct SettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("settings.syncExplanation")
 
+                        if SharedDataSafetyGate.isEnabled {
+                            ForEach(cloudSyncStore.financialConflicts(
+                                userScopeId: authStore.currentUserScopeId,
+                                budgetScopeId: budgetScopeId
+                            ), id: \.record) { conflict in
+                                FinancialConflictReview(
+                                    conflict: conflict,
+                                    members: memberViewModel.members,
+                                    currency: settingsStore.settings.currencyCode
+                                ) { review, decision in
+                                    do {
+                                        try cloudSyncStore.resolveFinancialConflict(
+                                            review, with: decision, in: modelContext,
+                                            userScopeId: authStore.currentUserScopeId,
+                                            budgetScopeId: budgetScopeId
+                                        )
+                                        Task { await refreshAllData(showFeedback: false, forceSync: true) }
+                                    } catch {
+                                        clearFeedbackMessage = "This change could not be resolved. Sync again and review the latest values."
+                                    }
+                                }
+                                .disabled(cloudSyncStore.isSyncing)
+                            }
+                        }
+
                         Button {
                             Task {
                                 await refreshAllData(showFeedback: true, forceSync: true)
@@ -1117,4 +1142,92 @@ struct SettingsView: View {
         .environmentObject(CloudSyncStore())
         .environmentObject(AppRefreshStore())
         .modelContainer(PreviewContainer.seeded)
+}
+
+private struct FinancialConflictReview: View {
+    let conflict: FinancialConflict
+    let members: [BudgetMember]
+    let currency: String
+    let resolve: (FinancialConflict, FinancialConflictResolution) -> Void
+    @State private var reviewing: FinancialConflict?
+
+    var body: some View {
+        DisclosureGroup("Change needs review") {
+            VStack(alignment: .leading, spacing: 10) {
+                if conflict.reason == .permissionDenied {
+                    Text("This account cannot change this shared record.")
+                } else if conflict.reason == .memberUnavailable {
+                    Text("A member in this change is no longer available.")
+                }
+                Text("Local changes").font(.headline)
+                ForEach(conflict.pending, id: \.mutationId) { change in
+                    Text(describe(change.intent))
+                }
+                Text("Cloud version").font(.headline)
+                Text(cloudSummary)
+                if conflict.remote != nil {
+                    Button("Review options") { reviewing = conflict }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 8)
+        }
+        .confirmationDialog(
+            "Choose which version to keep",
+            isPresented: Binding(get: { reviewing != nil }, set: { if !$0 { reviewing = nil } }),
+            titleVisibility: .visible,
+            presenting: reviewing
+        ) { review in
+            Button("Discard local changes and use cloud", role: .destructive) {
+                resolve(review, .acceptRemote)
+            }
+            if let version = review.remote?.rowVersion, review.reason != .permissionDenied,
+               review.reason != .memberUnavailable {
+                Button(review.pending.last?.intent == .delete ? "Delete cloud record" : "Apply latest local change",
+                       role: .destructive) {
+                    resolve(review, .reapplyLocal(expectedRowVersion: version))
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This choice applies to all pending changes for this record.")
+        }
+    }
+
+    private func member(_ id: UUID) -> String {
+        members.first(where: { $0.id == id })?.displayName ?? "Unknown member"
+    }
+
+    private func describe(_ intent: FinancialIntent) -> String {
+        switch intent {
+        case .delete: return "Delete this record"
+        case .transaction(let row):
+            let amount = row.amount.formatted(.currency(code: row.currencyCode ?? currency))
+            let summary = "\(row.title) · \(row.type) · \(amount) · \(row.occurredOn) · \(row.category) · \(member(row.createdByMemberId))"
+            let shares = row.splits.map { split in
+                "\(member(split.memberId)) · \(split.amount.formatted(.currency(code: row.currencyCode ?? currency)))"
+            }
+            return ([summary, row.paymentMethod, row.recurrenceRule].compactMap { $0 } + shares).joined(separator: "\n")
+        case .settlement(let row):
+            let amount = row.amount.formatted(.currency(code: row.currencyCode ?? currency))
+            return "\(member(row.fromMemberId)) → \(member(row.toMemberId)) · \(amount) · \(row.occurredOn)"
+        }
+    }
+
+    private var cloudSummary: String {
+        switch conflict.remote {
+        case nil: return "Sync to check the current cloud version."
+        case .missing: return "This record is no longer in the cloud."
+        case .transaction(let row):
+            let amount = row.amount.formatted(.currency(code: row.currencyCode ?? currency))
+            let summary = "\(row.title) · \(row.type) · \(amount) · \(row.occurredOn ?? String(row.date.prefix(10))) · \(row.category) · \(member(row.createdByMemberId))"
+            let shares = row.splits.map { split in
+                "\(member(split.memberId)) · \(split.amount.formatted(.currency(code: row.currencyCode ?? currency)))"
+            }
+            return ([summary, row.paymentMethod, row.recurrenceRule].compactMap { $0 } + shares).joined(separator: "\n")
+        case .settlement(let row):
+            let amount = row.amount.formatted(.currency(code: row.currencyCode ?? currency))
+            return "\(member(row.fromMemberId)) → \(member(row.toMemberId)) · \(amount) · \(row.occurredOn ?? String(row.date.prefix(10)))"
+        }
+    }
 }

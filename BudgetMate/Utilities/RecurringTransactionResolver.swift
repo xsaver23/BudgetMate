@@ -42,13 +42,14 @@ enum RecurringTransactionResolver {
     }
 
     private static func occurrences(of transaction: Transaction, in interval: DateInterval, calendar: Calendar) -> [Transaction] {
-        if interval.contains(transaction.date) {
+        if isInMonth(transaction.date, interval: interval) {
             return [transaction]
         }
 
         guard transaction.isMonthlyRecurring,
               transaction.date < interval.end,
-              let occurrenceDate = monthlyOccurrenceDate(for: transaction.date, in: interval, calendar: calendar) else {
+              let occurrenceDate = monthlyOccurrenceDate(for: transaction.date, in: interval, calendar: calendar),
+              isInMonth(occurrenceDate, interval: interval) else {
             return []
         }
 
@@ -64,13 +65,20 @@ enum RecurringTransactionResolver {
         return [copy(transaction, occurrenceDate: occurrenceDate)]
     }
 
+    private static func isInMonth(_ date: Date, interval: DateInterval) -> Bool {
+        date >= interval.start && date < interval.end
+    }
+
     private static func monthlyOccurrenceDate(for sourceDate: Date, in interval: DateInterval, calendar: Calendar) -> Date? {
         let sourceComponents = calendar.dateComponents([.day, .hour, .minute, .second], from: sourceDate)
-        let intervalComponents = calendar.dateComponents([.year, .month], from: interval.start)
+        // Month boundaries may use a different time zone from the display
+        // calendar. Midnight at the start can still be the previous month.
+        let middle = interval.start.addingTimeInterval(interval.duration / 2)
+        let intervalComponents = calendar.dateComponents([.year, .month], from: middle)
         var targetComponents = DateComponents()
         targetComponents.year = intervalComponents.year
         targetComponents.month = intervalComponents.month
-        targetComponents.day = min(sourceComponents.day ?? 1, daysInMonth(for: interval.start, calendar: calendar))
+        targetComponents.day = min(sourceComponents.day ?? 1, daysInMonth(for: middle, calendar: calendar))
         targetComponents.hour = sourceComponents.hour
         targetComponents.minute = sourceComponents.minute
         targetComponents.second = sourceComponents.second

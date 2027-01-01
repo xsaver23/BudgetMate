@@ -61,11 +61,13 @@ final class PersistenceStartupCoordinator: ObservableObject {
         guard !isWorking else { return }
         isWorking = true
         feedbackMessage = nil
+        // An open attempt may change the store, so earlier verification no
+        // longer vouches for it, whether or not the attempt succeeds.
+        verifiedArchiveURL = nil
         state = .opening
         do {
             let session = try factory.makeSession()
             state = .ready(session)
-            verifiedArchiveURL = nil
         } catch let failure as PersistenceOpenFailure {
             state = .failed(PersistenceFailureContext(failure: failure))
         } catch {
@@ -87,8 +89,11 @@ final class PersistenceStartupCoordinator: ObservableObject {
         guard let context = failureContext, !isWorking else { return }
         isWorking = true
         defer { isWorking = false }
+        // Only this attempt's result may enable reset.
+        verifiedArchiveURL = nil
         do {
             let result: PersistenceArchiveResult
+            var isSupportOnly = false
             do {
                 result = try recoveryService.createSchema3RecoveryArchive(
                     for: context.descriptor,
@@ -101,10 +106,21 @@ final class PersistenceStartupCoordinator: ObservableObject {
                     reason: "persistence startup failure",
                     failureCode: context.reason.rawValue
                 )
+            } catch PersistenceRecoveryError.storeUnreadable {
+                // Contradictory metadata and ambiguous read failures are
+                // deliberately not caught here and publish nothing.
+                result = try recoveryService.createSupportOnlyArchive(
+                    for: context.descriptor,
+                    reason: "persistence startup failure",
+                    failureCode: context.reason.rawValue
+                )
+                isSupportOnly = true
             }
             latestArchiveURL = result.archiveURL
             verifiedArchiveURL = result.isRestorable ? result.archiveURL : nil
-            if result.manifest.legacyMetadataStatus?.requiresManualReview == true {
+            if isSupportOnly {
+                feedbackMessage = "Support-only archive created. The local store is unreadable, so this archive cannot be used to restore or reset local data."
+            } else if result.manifest.legacyMetadataStatus?.requiresManualReview == true {
                 feedbackMessage = "Support archive verified. Restore is blocked until legacy sync metadata is reviewed."
             } else {
                 feedbackMessage = result.isRestorable
@@ -120,6 +136,7 @@ final class PersistenceStartupCoordinator: ObservableObject {
         guard let context = failureContext, !isWorking else { return }
         isWorking = true
         feedbackMessage = nil
+        verifiedArchiveURL = nil
         do {
             _ = try recoveryService.restoreArchive(at: archiveURL, to: context.descriptor)
             isWorking = false
@@ -135,14 +152,16 @@ final class PersistenceStartupCoordinator: ObservableObject {
 
     func resetLocalCache() {
         guard let context = failureContext,
-              let verifiedArchiveURL,
+              let archiveURL = verifiedArchiveURL,
               !isWorking else { return }
         isWorking = true
         feedbackMessage = nil
+        // Authorization is single use. A rejected reset needs a fresh archive.
+        verifiedArchiveURL = nil
         do {
             try recoveryService.resetLocalCache(
                 for: context.descriptor,
-                requiringVerifiedArchive: verifiedArchiveURL
+                requiringVerifiedArchive: archiveURL
             )
             isWorking = false
             open()

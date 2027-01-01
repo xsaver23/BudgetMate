@@ -74,6 +74,7 @@ import {
   transactionsForMonth,
   uniqueTransactions
 } from "./domain/budgetMath";
+import { editConflict, withAccessibleSelection } from "./domain/editorSafety";
 import { defaultBudgetSettings } from "./domain/defaults";
 import {
   categoryBudgetMinorUnits,
@@ -117,13 +118,17 @@ import {
   upsertCloudMember,
   upsertCloudSettings,
 } from "./data/cloudRepository";
-import type { QueuedGateCFinancialMutation } from "./data/gateCFinancialOutbox";
+import { ConflictReview } from "./ConflictReview";
+import { listGateCConflicts, resolveGateCConflict } from "./data/gateCFinancialOutbox";
+import type { GateCConflict, GateCConflictResolution, QueuedGateCFinancialMutation } from "./data/gateCFinancialOutbox";
 import { gateCFinancialWritesEnabled, gateCFinancialWritesReadOnlyMessage } from "./data/gateCRollout";
 import {
   appStatesEqual,
   clearState,
   cloudSelectedBudgetStorageKey,
   cloudStateStorageKey,
+  commitLocalImport,
+  localImportRollbackStorageKey,
   exportState,
   importState,
   loadCloudState,
@@ -210,7 +215,7 @@ function transactionSplitsForForm(
 }
 
 type CloudRefreshRequest = {
-  preferredBudgetId: string;
+  preferredBudgetId?: string;
   background: boolean;
 };
 
@@ -324,6 +329,8 @@ function App() {
     supabaseConfigStatus === "configured" ? "Sign in to sync with Supabase." : "Saved on this device"
   );
   const [cloudError, setCloudError] = useState("");
+  const [conflicts, setConflicts] = useState<GateCConflict[]>([]);
+  const accountConflicts = conflicts.filter(item => item.mutation.userId === session?.user.id);
   const [pendingInvites, setPendingInvites] = useState<BudgetInvite[]>([]);
   const [verifiedCloudBudgetIds, setVerifiedCloudBudgetIds] = useState<string[]>([]);
   const [isCloudSyncing, setIsCloudSyncing] = useState(false);
@@ -351,7 +358,6 @@ function App() {
   const activeUserId = useRef<string | null>(null);
   const sessionUser = useRef<User | null>(null);
   const syncModeRef = useRef<SyncMode>(syncMode);
-  const currentBudgetIdRef = useRef(state.currentBudgetId);
   const settingsWrites = useRef(new Map<string, PendingSettingsWrite>());
   const addTransactionButtonRef = useRef<HTMLButtonElement | null>(null);
 
@@ -389,7 +395,6 @@ function App() {
 
   sessionUser.current = session?.user ?? null;
   syncModeRef.current = syncMode;
-  currentBudgetIdRef.current = state.currentBudgetId;
 
   const canUseCloud = syncMode === "cloud" && !!session?.user && !!supabase;
   const syncStatus = syncMode !== "cloud"
@@ -398,7 +403,7 @@ function App() {
       ? "Syncing…"
       : !isOnline
         ? "Offline"
-        : cloudError
+        : cloudError || accountConflicts.length > 0
           ? "Needs attention"
           : lastSyncedAt
             ? `Synced ${syncAgeLabel(lastSyncedAt, syncClock)}`
@@ -619,31 +624,47 @@ function App() {
     if (!canPersistState) {
       return;
     }
-    saveState(state, activeStorageKey);
+    // A refresh in another tab can finish between render and this effect.
+    // Only explicit picker, create and invite actions supersede its selection.
+    const persisted = activeStorageKey === localStateStorageKey ? state : withAccessibleSelection(
+      state, window.localStorage.getItem(cloudSelectedBudgetStorageKey(state.currentUserId))
+    );
+    saveState(persisted, activeStorageKey);
   }, [activeStorageKey, canPersistState, state]);
 
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
-      if (event.storageArea !== window.localStorage || event.key !== activeStorageKey) {
+      if (event.storageArea !== window.localStorage) return;
+      const user = sessionUser.current;
+      if (syncModeRef.current === "cloud" && user && event.key === cloudSelectedBudgetStorageKey(user.id)) {
+        const choice = window.localStorage.getItem(event.key);
+        if (choice) {
+          if (queuedCloudRefresh.current) queuedCloudRefresh.current.preferredBudgetId = undefined;
+          cloudDataVersion.current += 1;
+          setState(current => withAccessibleSelection(current, choice));
+        }
         return;
       }
+      if (event.key !== activeStorageKey) return;
 
       if (syncModeRef.current === "cloud") {
-        const user = sessionUser.current;
         if (!user || pendingCloudMutations.current > 0) {
           return;
         }
         if (!event.newValue) {
-          void reloadCloudState(currentBudgetIdRef.current, { background: true });
+          void reloadCloudState(undefined, { background: true });
           return;
         }
-        const cachedState = loadState(activeStorageKey);
+        const cachedState = withAccessibleSelection(
+          loadState(activeStorageKey), window.localStorage.getItem(cloudSelectedBudgetStorageKey(user.id))
+        );
         if (cachedState.currentUserId !== user.id) {
           return;
         }
         setState((current) => (appStatesEqual(current, cachedState) ? current : cachedState));
+        // The cache already contains the other tab's refresh. Fetching on
+        // every write would make two tabs trigger each other indefinitely.
         cloudDataVersion.current += 1;
-        void reloadCloudState(currentBudgetIdRef.current, { background: true });
         return;
       }
 
@@ -684,7 +705,7 @@ function App() {
       }
       refreshTimer = window.setTimeout(() => {
         refreshTimer = undefined;
-        void reloadCloudState(currentBudgetIdRef.current, { background: true });
+        void reloadCloudState(undefined, { background: true });
       }, CLOUD_INVALIDATION_DEBOUNCE_MS);
     };
 
@@ -719,8 +740,24 @@ function App() {
     };
   }, [canUseCloud, session?.user.id]);
 
+  function refreshConflictList(userId: string) {
+    if (sessionUser.current?.id === userId && syncModeRef.current === "cloud") {
+      setConflicts(listGateCConflicts(userId));
+    }
+  }
+
+  function resolveConflict(conflict: GateCConflict, decision: GateCConflictResolution) {
+    const userId = sessionUser.current?.id;
+    if (!userId || conflict.mutation.userId !== userId || syncModeRef.current !== "cloud" ||
+        !gateCFinancialWritesEnabled) return;
+    resolveGateCConflict(userId, conflict.mutation.parameters.p_client_mutation_id, decision);
+    refreshConflictList(userId);
+    cloudDataVersion.current += 1;
+    void reloadCloudState();
+  }
+
   async function reloadCloudState(
-    preferredBudgetId = currentBudgetIdRef.current,
+    preferredBudgetId?: string,
     options: { background?: boolean } = {}
   ): Promise<void> {
     if (!sessionUser.current || syncModeRef.current !== "cloud") {
@@ -729,7 +766,7 @@ function App() {
 
     const existingRequest = queuedCloudRefresh.current;
     queuedCloudRefresh.current = {
-      preferredBudgetId,
+      preferredBudgetId: preferredBudgetId ?? existingRequest?.preferredBudgetId,
       background: (existingRequest?.background ?? true) && !!options.background
     };
 
@@ -761,9 +798,9 @@ function App() {
         const refreshVersion = cloudDataVersion.current;
         try {
           if (gateCFinancialWritesEnabled) {
-            const replayed = await replayGateCFinancialMutations(activeUser.id);
+            const replayed = await replayGateCFinancialMutations(activeUser.id)
+              .finally(() => refreshConflictList(activeUser.id));
             if (replayed.length > 0) {
-              cloudDataVersion.current += 1;
               setCloudMessage(`Saved ${replayed.length} pending financial ${replayed.length === 1 ? "change" : "changes"}`);
             }
           } else if (pendingGateCFinancialMutations(activeUser.id).length > 0) {
@@ -786,14 +823,22 @@ function App() {
           if (refreshVersion !== cloudDataVersion.current || pendingCloudMutations.current > 0) {
             if (!queuedCloudRefresh.current) {
               queuedCloudRefresh.current = {
-                preferredBudgetId: currentBudgetIdRef.current,
                 background: true
               };
             }
             continue;
           }
 
-          setState((current) => (appStatesEqual(current, nextState) ? current : nextState));
+          // Only creation and accepting an invite explicitly request a budget.
+          // Ordinary refreshes must honor the latest picker or cross-tab selection.
+          const resolved = withAccessibleSelection(
+            nextState,
+            request.preferredBudgetId ?? window.localStorage.getItem(cloudSelectedBudgetStorageKey(activeUser.id))
+          );
+          if (request.preferredBudgetId && resolved.currentBudgetId === request.preferredBudgetId) {
+            window.localStorage.setItem(cloudSelectedBudgetStorageKey(activeUser.id), resolved.currentBudgetId);
+          }
+          setState((current) => (appStatesEqual(current, resolved) ? current : resolved));
           setVerifiedCloudBudgetIds(nextState.budgets.map((budget) => budget.id));
           setPendingInvites(invites);
           setCloudError("");
@@ -866,7 +911,7 @@ function App() {
           if (succeeded) {
             setCloudMessage(successMessage);
           }
-          void reloadCloudState(currentBudgetIdRef.current, { background: true });
+          void reloadCloudState(undefined, { background: true });
         }
       }
     };
@@ -1202,10 +1247,15 @@ function App() {
     window.setTimeout(() => addTransactionButtonRef.current?.focus(), 0);
   }
 
-  function updateTransaction(id: string, form: TransactionFormState) {
-    const source = state.transactions.find((candidate) => candidate.id === id);
-    if (!source) {
-      return;
+  function updateTransaction(source: BudgetTransaction, form: TransactionFormState) {
+    const id = source.id;
+    const conflict = editConflict(source, state.transactions.find(candidate => candidate.id === id));
+    if (conflict) return conflict;
+    // The storage event might still be waiting behind the submit click.
+    if (syncMode === "local") {
+      const stored = loadState(localStateStorageKey);
+      const storageConflict = editConflict(source, stored.transactions.find(candidate => candidate.id === id));
+      if (storageConflict) return storageConflict;
     }
     const decision = transactionMutationDecision(source);
     if (!decision.isAllowed) {
@@ -1460,19 +1510,41 @@ function App() {
     return true;
   }
 
-  function handleImport() {
+  function handleImport(restore = false) {
     if (syncModeRef.current === "cloud") {
       setImportError("Cloud imports are disabled because a refresh would replace them. Sign out and use local mode to import a backup.");
       return;
     }
-    const nextState = importState(importText);
-    if (!nextState) {
-      setImportError("That file does not match BudgetMate web data.");
-      return;
-    }
     setImportError("");
-    setImportText("");
-    setState(nextState);
+    try {
+      const raw = restore ? window.localStorage.getItem(localImportRollbackStorageKey) : importText;
+      const nextState = raw ? importState(raw) : null;
+      if (!nextState) {
+        setImportError(restore ? "No usable pre-import backup was found." :
+          "Invalid backup. Check the budgets, members and transaction details. Your data is unchanged.");
+        return;
+      }
+      const describe = (data: AppState) => [
+        [data.budgets.length, "budget"], [data.transactions.length, "transaction"], [data.settlements.length, "settlement"]
+      ].map(([count, label]) => `${count} ${label}${count === 1 ? "" : "s"}`).join(", ");
+      const accepted = window.confirm(
+        `${restore ? "Restore the previous ledger" : "Import this backup"}?\n\n` +
+        `Replace: ${describe(state)}\nWith: ${describe(nextState)}\n\n` +
+        "A copy of the current ledger will be kept on this device until the next import or reset."
+      );
+      if (!accepted) return;
+      if (!appStatesEqual(loadState(localStateStorageKey), state)) {
+        setImportError("This ledger changed in another tab. Review the latest entries and try again.");
+        return;
+      }
+      commitLocalImport(nextState);
+      setImportText("");
+      setState(nextState);
+      setToastMessage(restore ? "Previous ledger restored" : "Backup imported");
+      window.setTimeout(() => setToastMessage(""), 3000);
+    } catch {
+      setImportError("Import stopped. Check browser storage and available space, then try again.");
+    }
   }
 
   async function handleAuthSubmit(mode: "signin" | "signup", email: string, password: string, displayName: string) {
@@ -1539,6 +1611,8 @@ function App() {
 
   function selectBudget(budgetId: string) {
     if (syncModeRef.current === "cloud" && sessionUser.current?.id) {
+      cloudDataVersion.current += 1;
+      if (queuedCloudRefresh.current) queuedCloudRefresh.current.preferredBudgetId = undefined;
       window.localStorage.setItem(cloudSelectedBudgetStorageKey(sessionUser.current.id), budgetId);
     }
     setState((current) => ({
@@ -1696,6 +1770,12 @@ function App() {
           </div>
         )}
 
+        {canUseCloud && gateCFinancialWritesEnabled && state.currentUserId === session?.user.id && (
+          <ConflictReview state={state} conflicts={accountConflicts}
+            disabled={isCloudSyncing || isCloudLoading || !isOnline || !!cloudError}
+            onResolve={resolveConflict} />
+        )}
+
         {activeTab !== "settings" && budgetMembers.length > 1 && (
           <div className="member-subbar">
             <span>Filter by member</span>
@@ -1784,7 +1864,8 @@ function App() {
             onUnhideCategory={unhideCategory}
             onAddMember={addMember}
             onImportTextChange={setImportText}
-            onImport={handleImport}
+            onImport={() => handleImport()}
+            onRestoreImport={() => handleImport(true)}
             onReset={() => {
               const resetMessage =
                 syncMode === "cloud"
@@ -1795,6 +1876,7 @@ function App() {
                   clearState(activeStorageKey);
                   void reloadCloudState();
                 } else {
+                  window.localStorage.removeItem(localImportRollbackStorageKey);
                   setState(resetState(localStateStorageKey));
                 }
               }
@@ -1880,7 +1962,7 @@ function App() {
           transactions={budgetTransactions}
           defaultMemberId={editingTransaction.createdByMemberId}
           onClose={closeEditTransactionDialog}
-          onSubmit={(form) => updateTransaction(editingTransaction.id, form)}
+          onSubmit={(form) => updateTransaction(editingTransaction, form)}
         />
       )}
       {toastMessage && (
@@ -3010,6 +3092,7 @@ function SettingsView({
   onAddMember,
   onImportTextChange,
   onImport,
+  onRestoreImport,
   onReset,
   onRefresh,
   onSignOut,
@@ -3041,6 +3124,7 @@ function SettingsView({
   onAddMember: (name: string, email: string) => boolean;
   onImportTextChange: (value: string) => void;
   onImport: () => void;
+  onRestoreImport: () => void;
   onReset: () => void;
   onRefresh: () => void;
   onSignOut: () => void;
@@ -3617,6 +3701,11 @@ function SettingsView({
                 <Upload size={17} aria-hidden="true" />
                 Import
               </button>
+              {syncMode === "local" && window.localStorage.getItem(localImportRollbackStorageKey) && (
+                <button className="ghost-button" onClick={onRestoreImport}>
+                  Restore previous ledger
+                </button>
+              )}
             </div>
           </div>
           <div className="danger-zone">
@@ -3653,7 +3742,7 @@ function TransactionDialog({
   transactions: BudgetTransaction[];
   defaultMemberId?: string;
   onClose: () => void;
-  onSubmit: (form: TransactionFormState) => void;
+  onSubmit: (form: TransactionFormState) => string | void;
 }) {
   const resolvedDefaultMemberId = defaultMemberId ?? transaction?.createdByMemberId ?? members[0]?.id ?? "";
   const recurrence = parseMonthlyRecurrence(transaction?.recurrenceRule);
@@ -3849,8 +3938,8 @@ function TransactionDialog({
       return;
     }
 
-    setFormError("");
-    onSubmit(form);
+    const error = onSubmit(form);
+    setFormError(error || "");
   }
 
   return (

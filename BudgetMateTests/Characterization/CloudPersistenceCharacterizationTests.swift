@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 import XCTest
 @testable import BudgetMate
 
@@ -902,6 +903,561 @@ final class CloudPersistenceCharacterizationTests: XCTestCase {
             store.userFacingMessage(for: NSError(domain: "PostgREST", code: 403, userInfo: [NSLocalizedDescriptionKey: rowLevelSecurityError])),
             setupMessage
         )
+    }
+}
+
+@MainActor
+final class FinancialSyncTests: XCTestCase {
+    private typealias Fixtures = BudgetMateTestFixtures
+    private let user = Fixtures.aliceUserID.uuidString
+    private let budget = Fixtures.sharedBudgetID.uuidString
+
+    @MainActor
+    private final class Remote {
+        var transactions: [CloudTransactionRow] = []
+        var settlements: [CloudSettlementRow] = []
+        var calls: [FinancialMutation] = []
+        var memberReads = 0
+        var beforeMembers: ((Int) throws -> Void)?
+        var onSubmit: ((FinancialMutation) throws -> Void)?
+        var replayed = false
+
+        func store(_ defaults: UserDefaults, enabled: Bool = true) -> CloudSyncStore {
+            let transport = SupabaseBudgetSyncService.SyncTransport(
+                writesEnabled: enabled,
+                transactions: { budget in self.transactions.filter { $0.budgetId == budget } },
+                settlements: { budget in self.settlements.filter { $0.budgetId == budget } },
+                members: { _ in
+                    self.memberReads += 1
+                    try self.beforeMembers?(self.memberReads)
+                    return [BudgetMateTestFixtures.alice, BudgetMateTestFixtures.bob]
+                },
+                submit: { job in
+                    self.calls.append(job)
+                    try self.onSubmit?(job)
+                    return SharedDataSafetyMutationResult(
+                        recordId: job.record.id, rowVersion: job.expectedRowVersion + 1,
+                        deleted: job.intent == .delete, replayed: self.replayed
+                    )
+                }
+            )
+            return CloudSyncStore(service: SupabaseBudgetSyncService(transport: transport), userDefaults: defaults)
+        }
+    }
+
+    private func container(at url: URL? = nil) throws -> ModelContainer {
+        let schema = BudgetMateSchema.current
+        let config: ModelConfiguration
+        if let url {
+            config = ModelConfiguration("Sync", schema: schema, url: url, cloudKitDatabase: .none)
+        } else {
+            config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        }
+        let container = try ModelContainer(for: schema, configurations: [config])
+        container.mainContext.autosaveEnabled = false
+        return container
+    }
+
+    @discardableResult
+    private func pull(_ store: CloudSyncStore, into context: ModelContext) async throws -> CloudBudgetSyncSummary {
+        // Deliberately reuse stale empty snapshots, including after inserts.
+        try await store.sync(
+            settings: Fixtures.settings, members: [Fixtures.alice, Fixtures.bob],
+            transactions: [], settlements: [], into: context, userScopeId: user, budgetScopeId: budget
+        )
+    }
+
+    private func assertPhysicalRows(_ context: ModelContext) throws {
+        let transactions = try context.fetch(FetchDescriptor<Transaction>())
+        let settlements = try context.fetch(FetchDescriptor<Settlement>())
+        XCTAssertEqual(transactions.count, 1)
+        XCTAssertEqual(Set(transactions.map(\.id)), [Fixtures.equalSplitTransactionID])
+        XCTAssertEqual(settlements.count, 1)
+        XCTAssertEqual(Set(settlements.map(\.id)), [Fixtures.settlementID])
+        let splits = try context.fetch(FetchDescriptor<TransactionSplit>())
+        XCTAssertEqual(splits.count, 2)
+        XCTAssertEqual(Set(splits.map(\.id)), [Fixtures.firstSplitID, Fixtures.secondSplitID])
+        XCTAssertTrue(splits.allSatisfy { $0.transaction === transactions.first })
+    }
+
+    func testFinalMemberTimeoutRetriesStaleArraysAndReopensWithoutDuplicates() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("sync.store")
+        do {
+            let database = try container(at: url)
+            let context = database.mainContext
+            let remote = Remote()
+            remote.transactions = [Fixtures.cloudTransactionRow, Fixtures.cloudTransactionRow]
+            remote.settlements = [Fixtures.cloudSettlementRow, Fixtures.cloudSettlementRow]
+            remote.beforeMembers = { attempt in
+                if attempt <= 2 {
+                    XCTAssertFalse(context.hasChanges)
+                    XCTAssertEqual(try context.fetchCount(FetchDescriptor<Transaction>()), 0)
+                    XCTAssertEqual(try context.fetchCount(FetchDescriptor<Settlement>()), 0)
+                }
+                if attempt == 1 { throw URLError(.timedOut) }
+            }
+            let store = remote.store(Fixtures.isolatedDefaults())
+            let summary = try await pull(store, into: context)
+            XCTAssertEqual(summary.pulledMembers, 2)
+            XCTAssertEqual(remote.memberReads, 2)
+            try assertPhysicalRows(context)
+            try await pull(store, into: context)
+            try assertPhysicalRows(context)
+            // Also repair physical duplicates left by an older build.
+            context.insert(Fixtures.equalSplitExpense())
+            context.insert(Fixtures.settlement())
+            try context.save()
+            try await pull(store, into: context)
+            try assertPhysicalRows(context)
+        }
+        let reopened = try container(at: url)
+        try assertPhysicalRows(reopened.mainContext)
+    }
+
+    func testGateOffKeepsDirtyDuplicatesExactSplitsAndOtherScopes() async throws {
+        let database = try container()
+        let context = database.mainContext
+        let remote = Remote()
+        remote.transactions = [Fixtures.cloudTransactionRow]
+        remote.settlements = [Fixtures.cloudSettlementRow]
+        let store = remote.store(Fixtures.isolatedDefaults(), enabled: false)
+        let dirty = Fixtures.equalSplitExpense(amount: 22.58)
+        dirty.amountMinorUnits = 2258
+        dirty.currencyCode = "USD"
+        for split in dirty.splits {
+            split.amountMinorUnits = 1129
+            split.currencyCode = "USD"
+        }
+        let payment = Fixtures.settlement(amount: 3.21)
+        payment.amountMinorUnits = 321
+        payment.currencyCode = "USD"
+        let other = Fixtures.equalSplitExpense(amount: 400)
+        let otherPayment = Fixtures.settlement(amount: 300)
+        other.ownerUserId = user
+        otherPayment.ownerUserId = user
+        context.insert(Fixtures.equalSplitExpense())
+        context.insert(Fixtures.settlement())
+        context.insert(dirty)
+        context.insert(payment)
+        context.insert(other)
+        context.insert(otherPayment)
+        store.saveTransaction(dirty, userScopeId: user, budgetScopeId: budget)
+        store.saveSettlement(payment, userScopeId: user, budgetScopeId: budget)
+        let editID = try XCTUnwrap(dirty.lastMutationId)
+        let paymentID = try XCTUnwrap(payment.lastMutationId)
+        try await pull(store, into: context)
+        let rows = try ScopedFinancialRows(in: context, budget: budget)
+        XCTAssertEqual(rows.transactions.count, 1)
+        XCTAssertEqual(rows.settlements.count, 1)
+        XCTAssertTrue(rows.transactions.first === dirty)
+        XCTAssertTrue(rows.settlements.first === payment)
+        XCTAssertEqual(dirty.lastMutationId, editID)
+        XCTAssertEqual(payment.lastMutationId, paymentID)
+        XCTAssertTrue(dirty.needsSync && payment.needsSync)
+        XCTAssertEqual(dirty.amountMinorUnits, 2258)
+        XCTAssertEqual(payment.amountMinorUnits, 321)
+        XCTAssertEqual(dirty.splits.count, 2)
+        XCTAssertTrue(dirty.splits.allSatisfy { $0.transaction === dirty && $0.amountMinorUnits == 1129 })
+        XCTAssertEqual(other.amount, 400)
+        XCTAssertEqual(otherPayment.amount, 300)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Transaction>()), 2)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Settlement>()), 2)
+        XCTAssertTrue(remote.calls.isEmpty)
+        XCTAssertTrue(store.hasSyncIssue)
+    }
+
+    func testAmbiguousDirtyCopiesAreNeitherPushedNorPruned() async throws {
+        let database = try container()
+        let context = database.mainContext
+        let remote = Remote()
+        let store = remote.store(Fixtures.isolatedDefaults())
+        let edits = [Fixtures.expense(amount: 1), Fixtures.expense(amount: 2)]
+        let payments = [Fixtures.settlement(amount: 3), Fixtures.settlement(amount: 4)]
+        for edit in edits {
+            edit.needsSync = true
+            edit.lastMutationId = UUID()
+            context.insert(edit)
+        }
+        for payment in payments {
+            payment.needsSync = true
+            payment.lastMutationId = UUID()
+            context.insert(payment)
+        }
+        let editIDs = Set(edits.compactMap(\.lastMutationId))
+        let paymentIDs = Set(payments.compactMap(\.lastMutationId))
+        try context.save()
+        try await pull(store, into: context)
+        let rows = try ScopedFinancialRows(in: context, budget: budget)
+        XCTAssertEqual(Set(rows.transactions.compactMap(\.lastMutationId)), editIDs)
+        XCTAssertEqual(Set(rows.settlements.compactMap(\.lastMutationId)), paymentIDs)
+        XCTAssertEqual(rows.transactions.filter(\.needsSync).count, 2)
+        XCTAssertEqual(rows.settlements.filter(\.needsSync).count, 2)
+        XCTAssertTrue(remote.calls.isEmpty)
+    }
+
+    func testOfflineEditsAdvanceOnlyTheirOwnDeletesAndReplayExactRequests() async throws {
+        let database = try container()
+        let context = database.mainContext
+        let remote = Remote()
+        let defaults = Fixtures.isolatedDefaults()
+        let offline = remote.store(defaults, enabled: false)
+        let transaction = Fixtures.expense()
+        let settlement = Fixtures.settlement(id: transaction.id)
+        transaction.rowVersion = 1
+        settlement.rowVersion = 1
+        offline.saveTransaction(transaction, userScopeId: user, budgetScopeId: budget)
+        offline.deleteTransaction(transaction, userScopeId: user, budgetScopeId: budget)
+        offline.saveSettlement(settlement, userScopeId: user, budgetScopeId: budget)
+        offline.deleteSettlement(settlement, userScopeId: user, budgetScopeId: budget)
+        offline.deleteTransaction(transaction, userScopeId: Fixtures.bobUserID.uuidString, budgetScopeId: budget)
+        let saved = FinancialOutbox(defaults: defaults).jobs
+        guard saved.count == 5 else { return XCTFail("Expected five durable operations before replay") }
+        XCTAssertTrue(remote.calls.isEmpty)
+        remote.onSubmit = { job in
+            if job.intent == .delete { throw CancellationError() }
+        }
+        do {
+            try await pull(remote.store(defaults), into: context)
+            XCTFail("Expected cancellation after the first edit receipt")
+        } catch is CancellationError {}
+        XCTAssertEqual(remote.calls.map(\.expectedRowVersion), [1, 2])
+        let interrupted = FinancialOutbox(defaults: defaults).jobs
+        XCTAssertEqual(interrupted.first?.expectedRowVersion, 2)
+        XCTAssertEqual(interrupted.first?.mutationId, saved[1].mutationId)
+        XCTAssertNil(interrupted.first?.conflict)
+        remote.onSubmit = nil
+        remote.replayed = true
+        let relaunched = remote.store(defaults)
+        try await pull(relaunched, into: context)
+        try await pull(relaunched, into: context)
+        XCTAssertEqual(remote.calls.map(\.expectedRowVersion), [1, 2, 2, 1, 2])
+        XCTAssertEqual(remote.calls.dropFirst().first, remote.calls.dropFirst(2).first)
+        XCTAssertEqual(remote.calls.map(\.mutationId), [saved[0], saved[1], saved[1], saved[2], saved[3]].map(\.mutationId))
+        XCTAssertEqual(FinancialOutbox(defaults: defaults).jobs, [saved[4]])
+    }
+
+    func testDirectSequentialEditsAndFirstAcknowledgementUseFreshIdentities() async throws {
+        let database = try container()
+        let remote = Remote()
+        let store = remote.store(Fixtures.isolatedDefaults())
+        let transaction = Fixtures.expense()
+        let settlement = Fixtures.settlement()
+        settlement.rowVersion = 1
+        store.saveTransaction(transaction, userScopeId: user, budgetScopeId: budget)
+        transaction.title = "Changed"
+        store.saveTransaction(transaction, userScopeId: user, budgetScopeId: budget)
+        store.deleteTransaction(transaction, userScopeId: user, budgetScopeId: budget)
+        store.saveSettlement(settlement, userScopeId: user, budgetScopeId: budget)
+        settlement.amount = 9
+        store.saveSettlement(settlement, userScopeId: user, budgetScopeId: budget)
+        store.deleteSettlement(settlement, userScopeId: user, budgetScopeId: budget)
+        try await pull(store, into: database.mainContext)
+        XCTAssertEqual(remote.calls.map(\.expectedRowVersion), [0, 1, 2, 1, 2, 3])
+        XCTAssertEqual(Set(remote.calls.map(\.mutationId)).count, 6)
+        XCTAssertEqual(remote.calls.filter { $0.intent == .delete }.map(\.expectedRowVersion), [2, 3])
+        XCTAssertTrue(store.financialConflicts(userScopeId: user, budgetScopeId: budget).isEmpty)
+    }
+
+    func testConflictHoldsSuccessorsAcrossRelaunchAndReviewedDeleteUsesFreshID() async throws {
+        let database = try container()
+        let context = database.mainContext
+        let defaults = Fixtures.isolatedDefaults()
+        let remote = Remote()
+        let offline = remote.store(defaults, enabled: false)
+        let edit = Fixtures.expense(title: "Offline", amount: 10.01)
+        edit.amountMinorUnits = 1001
+        edit.currencyCode = "USD"
+        edit.rowVersion = 1
+        offline.saveTransaction(edit, userScopeId: user, budgetScopeId: budget)
+        offline.deleteTransaction(edit, userScopeId: user, budgetScopeId: budget)
+        let independent = Fixtures.settlement()
+        independent.rowVersion = 1
+        offline.saveSettlement(independent, userScopeId: user, budgetScopeId: budget)
+        let newer = Fixtures.expense(title: "Other device")
+        newer.rowVersion = 5
+        remote.transactions = [
+            CloudTransactionRow(transaction: newer, userId: Fixtures.aliceUserID, budgetId: Fixtures.sharedBudgetID),
+            Fixtures.cloudTransactionRow
+        ]
+        remote.settlements = [Fixtures.cloudSettlementRow]
+        remote.onSubmit = { job in
+            if job.record.entity == .transaction { throw SupabaseBudgetSyncError.sharedDataMutationConflict }
+        }
+        let first = remote.store(defaults)
+        try await pull(first, into: context)
+        XCTAssertEqual(remote.calls.map(\.record.entity), [.transaction, .settlement])
+        XCTAssertEqual(remote.calls.map(\.expectedRowVersion), [1, 1])
+        XCTAssertEqual(remote.memberReads, 1)
+        try assertPhysicalRows(context)
+        let conflict = try XCTUnwrap(first.financialConflicts(userScopeId: user, budgetScopeId: budget).first)
+        XCTAssertEqual(conflict.reason, .version)
+        XCTAssertEqual(conflict.pending.count, 2)
+        XCTAssertEqual(conflict.pending.last?.intent, .delete)
+        guard case .transaction(let payload) = conflict.pending.first?.intent else {
+            return XCTFail("Missing held transaction payload")
+        }
+        XCTAssertEqual(payload.title, "Offline")
+        XCTAssertEqual(payload.amountMinorUnits, 1001)
+        XCTAssertTrue(first.hasSyncIssue)
+        let second = remote.store(defaults)
+        XCTAssertTrue(second.financialConflicts(userScopeId: user, budgetScopeId: user).isEmpty)
+        XCTAssertTrue(second.financialConflicts(userScopeId: Fixtures.bobUserID.uuidString, budgetScopeId: budget).isEmpty)
+        let restored = try XCTUnwrap(second.financialConflicts(userScopeId: user, budgetScopeId: budget).first)
+        XCTAssertEqual(restored.pending, conflict.pending)
+        XCTAssertNil(restored.remote)
+        try await pull(second, into: context)
+        XCTAssertEqual(remote.memberReads, 2)
+        XCTAssertEqual(remote.calls.count, 2)
+        let review = try XCTUnwrap(second.financialConflicts(userScopeId: user, budgetScopeId: budget).first)
+        XCTAssertEqual(review.remote?.rowVersion, 5)
+        XCTAssertThrowsError(try second.resolveFinancialConflict(
+            conflict, with: .acceptRemote, in: context, userScopeId: user, budgetScopeId: budget
+        ))
+        XCTAssertThrowsError(try second.resolveFinancialConflict(
+            review, with: .reapplyLocal(expectedRowVersion: 4), in: context, userScopeId: user, budgetScopeId: budget
+        ))
+        try second.resolveFinancialConflict(
+            review, with: .reapplyLocal(expectedRowVersion: 5), in: context, userScopeId: user, budgetScopeId: budget
+        )
+        remote.onSubmit = nil
+        remote.transactions = [Fixtures.cloudTransactionRow]
+        try await pull(remote.store(defaults), into: context)
+        XCTAssertEqual(remote.calls.count, 3)
+        let replacement = try XCTUnwrap(remote.calls.last)
+        XCTAssertEqual(replacement.intent, .delete)
+        XCTAssertEqual(replacement.expectedRowVersion, 5)
+        XCTAssertFalse(review.pending.contains { $0.mutationId == replacement.mutationId })
+        XCTAssertTrue(FinancialOutbox(defaults: defaults).jobs.isEmpty)
+    }
+
+    func testDirtySettlementCannotAdoptPulledVersionAndAcceptRemoteEndsReplay() async throws {
+        let database = try container()
+        let context = database.mainContext
+        let defaults = Fixtures.isolatedDefaults()
+        let remote = Remote()
+        let local = Fixtures.settlement(amount: 18)
+        local.needsSync = true
+        context.insert(local)
+        try context.save()
+        let newer = Fixtures.settlement(amount: 99)
+        newer.rowVersion = 8
+        remote.settlements = [
+            CloudSettlementRow(settlement: newer, userId: Fixtures.aliceUserID, budgetId: Fixtures.sharedBudgetID)
+        ]
+        remote.onSubmit = { _ in
+            throw NSError(domain: "RPC", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "The settlement already exists."
+            ])
+        }
+        let first = remote.store(defaults)
+        try await pull(first, into: context)
+        XCTAssertEqual(remote.calls.map(\.expectedRowVersion), [0])
+        XCTAssertNil(local.rowVersion)
+        XCTAssertTrue(local.needsSync)
+        XCTAssertEqual(local.amount, 18)
+        let second = remote.store(defaults)
+        try await pull(second, into: context)
+        let review = try XCTUnwrap(second.financialConflicts(userScopeId: user, budgetScopeId: budget).first)
+        XCTAssertEqual(review.reason, .version)
+        XCTAssertEqual(review.remote?.rowVersion, 8)
+        try second.resolveFinancialConflict(
+            review, with: .acceptRemote, in: context, userScopeId: user, budgetScopeId: budget
+        )
+        XCTAssertEqual(local.amount, 99)
+        XCTAssertEqual(local.rowVersion, 8)
+        XCTAssertFalse(local.needsSync)
+        try await pull(remote.store(defaults), into: context)
+        XCTAssertEqual(remote.calls.count, 1)
+        XCTAssertTrue(FinancialOutbox(defaults: defaults).jobs.isEmpty)
+    }
+
+    func testSettlementReplacementRequiresReviewOfEveryQueuedEdit() async throws {
+        let database = try container()
+        let context = database.mainContext
+        let defaults = Fixtures.isolatedDefaults()
+        let remote = Remote()
+        let store = remote.store(defaults)
+        let local = Fixtures.settlement(amount: 10)
+        local.rowVersion = 1
+        context.insert(local)
+        let newer = Fixtures.settlement(amount: 50)
+        newer.rowVersion = 6
+        remote.settlements = [
+            CloudSettlementRow(settlement: newer, userId: Fixtures.aliceUserID, budgetId: Fixtures.sharedBudgetID)
+        ]
+        remote.onSubmit = { _ in throw SupabaseBudgetSyncError.sharedDataMutationConflict }
+        store.saveSettlement(local, userScopeId: user, budgetScopeId: budget)
+        try await pull(store, into: context)
+        let stale = try XCTUnwrap(store.financialConflicts(userScopeId: user, budgetScopeId: budget).first)
+        local.amount = 12.34
+        local.currencyCode = "USD"
+        local.amountMinorUnits = 1234
+        store.saveSettlement(local, userScopeId: user, budgetScopeId: budget)
+        try await pull(store, into: context)
+        XCTAssertEqual(remote.calls.map(\.expectedRowVersion), [1])
+        XCTAssertEqual(local.rowVersion, 1)
+        XCTAssertTrue(local.needsSync)
+        XCTAssertThrowsError(try store.resolveFinancialConflict(
+            stale, with: .acceptRemote, in: context, userScopeId: user, budgetScopeId: budget
+        ))
+        let current = try XCTUnwrap(store.financialConflicts(userScopeId: user, budgetScopeId: budget).first)
+        XCTAssertEqual(current.pending.count, 2)
+        try store.resolveFinancialConflict(
+            current, with: .reapplyLocal(expectedRowVersion: 6), in: context, userScopeId: user, budgetScopeId: budget
+        )
+        let fresh = try XCTUnwrap(local.lastMutationId)
+        XCTAssertFalse(current.pending.contains { $0.mutationId == fresh })
+        remote.onSubmit = nil
+        try await pull(remote.store(defaults), into: context)
+        XCTAssertEqual(remote.calls.map(\.expectedRowVersion), [1, 6])
+        XCTAssertEqual(remote.calls.last?.mutationId, fresh)
+        XCTAssertEqual(remote.calls.last?.intent, current.pending.last?.intent)
+        XCTAssertEqual(local.rowVersion, 7)
+        XCTAssertEqual(local.amountMinorUnits, 1234)
+        XCTAssertFalse(local.needsSync)
+    }
+
+    func testDisabledGateHoldsDeletesDuringPullWithoutMaskingAnotherScope() async throws {
+        let database = try container()
+        let context = database.mainContext
+        let defaults = Fixtures.isolatedDefaults()
+        let remote = Remote()
+        remote.transactions = [Fixtures.cloudTransactionRow]
+        remote.settlements = [Fixtures.cloudSettlementRow]
+        let store = remote.store(defaults, enabled: false)
+        let otherUser = Fixtures.bobUserID.uuidString
+        store.deleteTransaction(
+            id: Fixtures.equalSplitTransactionID, expectedRowVersion: 1, userScopeId: otherUser, budgetScopeId: budget
+        )
+        remote.beforeMembers = { [weak store] _ in
+            store?.deleteSettlement(
+                id: Fixtures.settlementID, expectedRowVersion: 1, userScopeId: self.user, budgetScopeId: self.budget
+            )
+        }
+        try await pull(store, into: context)
+        remote.beforeMembers = nil
+        try await pull(remote.store(defaults, enabled: false), into: context)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Transaction>()), 1)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Settlement>()), 0)
+        XCTAssertTrue(remote.calls.isEmpty)
+        XCTAssertEqual(FinancialOutbox(defaults: defaults).jobs.map(\.expectedRowVersion), [1, 1])
+    }
+
+    func testRejectedMemberAndPermissionChangesLeaveOtherRecordsFreeToSync() async throws {
+        for (error, reason) in [(SupabaseBudgetSyncError.memberReferenceForbidden, FinancialConflictReason.memberUnavailable),
+                                (.invalidMemberReference, .memberUnavailable),
+                                (.financialWriteForbidden, .permissionDenied)] {
+            let database = try container()
+            let defaults = Fixtures.isolatedDefaults()
+            let remote = Remote()
+            let offline = remote.store(defaults, enabled: false)
+            let expense = Fixtures.expense()
+            expense.rowVersion = 1
+            offline.saveTransaction(expense, userScopeId: user, budgetScopeId: budget)
+            let settlement = Fixtures.settlement()
+            settlement.rowVersion = 1
+            offline.saveSettlement(settlement, userScopeId: user, budgetScopeId: budget)
+            remote.onSubmit = { job in
+                if job.record.entity == .transaction { throw error }
+            }
+            try await pull(remote.store(defaults), into: database.mainContext)
+            let reopened = remote.store(defaults)
+            try await pull(reopened, into: database.mainContext)
+            XCTAssertEqual(remote.calls.map { $0.record.entity }, [.transaction, .settlement])
+            let reviews = reopened.financialConflicts(userScopeId: user, budgetScopeId: budget)
+            XCTAssertEqual(reviews.map(\.reason), [reason])
+        }
+    }
+
+    func testLegacyDeletionImportAndMissingAndDeletedConflictsSurviveRetry() async throws {
+        let database = try container()
+        let context = database.mainContext
+        let defaults = Fixtures.isolatedDefaults()
+        let remote = Remote()
+        let deletion = PendingCloudDeletion(
+            entity: .settlement, recordId: Fixtures.settlementID, userScopeId: user,
+            budgetScopeId: budget, expectedRowVersion: 4, mutationId: UUID()
+        )
+        let legacy = try JSONEncoder().encode([deletion])
+        defaults.set(CloudSyncStore.currentPendingCloudDeletionSafetyVersion,
+                     forKey: CloudSyncStore.pendingCloudDeletionSafetyVersionKey)
+        defaults.set(legacy, forKey: CloudSyncStore.pendingCloudDeletionsKey)
+        _ = remote.store(defaults, enabled: false)
+        // Simulate interruption between journal persistence and old-key cleanup.
+        defaults.set(legacy, forKey: CloudSyncStore.pendingCloudDeletionsKey)
+        let store = remote.store(defaults)
+        let edit = Fixtures.expense()
+        edit.rowVersion = 1
+        edit.needsSync = true
+        context.insert(edit)
+        try context.save()
+        remote.onSubmit = { job in
+            if job.intent == .delete { throw SupabaseBudgetSyncError.remoteDeleted }
+            throw SupabaseBudgetSyncError.mutationRecordNotFound
+        }
+        try await pull(store, into: context)
+        let relaunched = remote.store(defaults)
+        try await pull(relaunched, into: context)
+        XCTAssertEqual(remote.calls.count, 2)
+        XCTAssertEqual(remote.calls.first?.mutationId, deletion.mutationId)
+        XCTAssertEqual(remote.calls.first?.expectedRowVersion, 4)
+        let reviews = relaunched.financialConflicts(userScopeId: user, budgetScopeId: budget)
+        XCTAssertEqual(reviews.map(\.reason), [.deleted, .missing])
+        XCTAssertTrue(edit.needsSync)
+        for review in reviews {
+            XCTAssertThrowsError(try relaunched.resolveFinancialConflict(
+                review, with: .reapplyLocal(expectedRowVersion: 1), in: context, userScopeId: user, budgetScopeId: budget
+            ))
+            try relaunched.resolveFinancialConflict(
+                review, with: .acceptRemote, in: context, userScopeId: user, budgetScopeId: budget
+            )
+        }
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Transaction>()), 0)
+        XCTAssertTrue(FinancialOutbox(defaults: defaults).jobs.isEmpty)
+    }
+
+    func testLostReceiptRetriesSamePayloadAndInFlightEditOwnsItsAcknowledgement() async throws {
+        let database = try container()
+        let context = database.mainContext
+        let defaults = Fixtures.isolatedDefaults()
+        let remote = Remote()
+        let store = remote.store(defaults)
+        let payment = Fixtures.settlement(amount: 1)
+        payment.rowVersion = 1
+        payment.needsSync = true
+        context.insert(payment)
+        try context.save()
+        remote.onSubmit = { [weak remote] _ in
+            if remote?.calls.count == 1 {
+                remote?.replayed = true
+                throw URLError(.networkConnectionLost)
+            }
+        }
+        remote.beforeMembers = { [weak store] _ in
+            XCTAssertTrue(payment.needsSync)
+            XCTAssertEqual(payment.rowVersion, 1)
+            payment.amount = 2
+            store?.saveSettlement(payment, userScopeId: self.user, budgetScopeId: self.budget)
+        }
+        let stale = Fixtures.settlement(amount: 1)
+        stale.rowVersion = 2
+        remote.settlements = [
+            CloudSettlementRow(settlement: stale, userId: Fixtures.aliceUserID, budgetId: Fixtures.sharedBudgetID)
+        ]
+        try await pull(store, into: context)
+        remote.beforeMembers = nil
+        try await pull(store, into: context)
+        XCTAssertEqual(remote.calls.map(\.expectedRowVersion), [1, 1, 2])
+        XCTAssertEqual(remote.calls.first, remote.calls.dropFirst().first)
+        XCTAssertNotEqual(remote.calls.first?.mutationId, remote.calls.last?.mutationId)
+        XCTAssertEqual(payment.lastMutationId, remote.calls.last?.mutationId)
+        XCTAssertEqual(payment.rowVersion, 3)
+        XCTAssertEqual(payment.amount, 2)
+        XCTAssertFalse(payment.needsSync)
+        XCTAssertTrue(store.financialConflicts(userScopeId: user, budgetScopeId: budget).isEmpty)
     }
 }
 

@@ -1,4 +1,5 @@
 import XCTest
+import SwiftData
 import UIKit
 import SwiftUI
 @testable import BudgetMate
@@ -150,6 +151,86 @@ final class DashboardCharacterizationTests: XCTestCase {
         XCTAssertEqual(totals.remainingBudget, 300, accuracy: 0.001)
     }
 
+    func testDashboardMonthTotalsUseHalfOpenUTCIntervalsForOriginalAndGeneratedOccurrences() async throws {
+        let calendar = BudgetMateTestFixtures.utcCalendar
+        let marchStart = BudgetMateTestFixtures.marchFirst
+        let februaryLastSecond = marchStart.addingTimeInterval(-1)
+        let marchFirstSecond = marchStart.addingTimeInterval(1)
+        let february = try XCTUnwrap(calendar.dateInterval(of: .month, for: februaryLastSecond))
+        let march = try XCTUnwrap(calendar.dateInterval(of: .month, for: marchStart))
+        let lastExpense = BudgetMateTestFixtures.expense(amount: 10, date: februaryLastSecond)
+        let midnightExpense = BudgetMateTestFixtures.expense(
+            id: BudgetMateTestFixtures.equalSplitTransactionID, amount: 20, date: marchStart
+        )
+        let followingExpense = BudgetMateTestFixtures.expense(
+            id: BudgetMateTestFixtures.customSplitTransactionID, amount: 30, date: marchFirstSecond
+        )
+        let januaryStart = try XCTUnwrap(calendar.date(byAdding: .month, value: -2, to: marchStart))
+        let recurring = BudgetMateTestFixtures.expense(
+            id: BudgetMateTestFixtures.recurringTransactionID,
+            amount: 40,
+            date: januaryStart.addingTimeInterval(1),
+            recurrenceRule: "monthly"
+        )
+        let source = [lastExpense, midnightExpense, followingExpense, recurring]
+        let februaryMetrics = try await DashboardDerivedMetrics.compute(
+            transactions: source,
+            settlements: [],
+            members: [],
+            monthInterval: february,
+            selectedMemberId: nil,
+            monthlyBudget: 100,
+            calendar: calendar,
+            computeSettlements: false
+        )
+        let marchMetrics = try await DashboardDerivedMetrics.compute(
+            transactions: source,
+            settlements: [],
+            members: [],
+            monthInterval: march,
+            selectedMemberId: nil,
+            monthlyBudget: 100,
+            calendar: calendar,
+            computeSettlements: false
+        )
+
+        XCTAssertEqual(februaryMetrics.monthTransactions.map(\.id), [lastExpense.id, recurring.id])
+        XCTAssertEqual(februaryMetrics.monthTransactions.map(\.date), [februaryLastSecond, february.start.addingTimeInterval(1)])
+        XCTAssertEqual(Set(marchMetrics.monthTransactions.map(\.id)), [midnightExpense.id, followingExpense.id, recurring.id])
+        XCTAssertEqual(marchMetrics.monthTransactions.map(\.date), [marchFirstSecond, marchFirstSecond, marchStart])
+        XCTAssertEqual(marchMetrics.monthTransactions.compactMap(\.recurringSourceId), [recurring.id])
+        XCTAssertEqual(februaryMetrics.totals.totalExpenses, 50)
+        XCTAssertEqual(marchMetrics.totals.totalExpenses, 90)
+        XCTAssertEqual(februaryMetrics.totals.remainingBudget, 50)
+        XCTAssertEqual(marchMetrics.totals.remainingBudget, 10)
+
+        let beforeGeneratedOccurrence = DateInterval(start: marchStart, end: marchFirstSecond)
+        let occurrences = RecurringTransactionResolver.transactions(in: beforeGeneratedOccurrence, from: source, calendar: calendar)
+        XCTAssertEqual(occurrences.map(\.id), [midnightExpense.id])
+    }
+
+    func testGeneratedMonthlyOccurrenceIncludesEntireStopDayAndExcludesFollowingMonth() throws {
+        let calendar = BudgetMateTestFixtures.utcCalendar
+        let originalDate = try XCTUnwrap(calendar.date(from: DateComponents(
+            year: 2025, month: 1, day: 31, hour: 23, minute: 59, second: 59
+        )))
+        let lastOccurrence = BudgetMateTestFixtures.marchFirst.addingTimeInterval(-1)
+        // The rule stores a local civil date. The local day containing the last
+        // second of February in UTC also starts on February 28 in UTC.
+        let source = BudgetMateTestFixtures.recurringExpense(date: originalDate, endDate: lastOccurrence)
+        let savedStop = try XCTUnwrap(source.recurrenceEndDate)
+        XCTAssertEqual(calendar.startOfDay(for: savedStop), calendar.startOfDay(for: lastOccurrence))
+        XCTAssertLessThan(savedStop, lastOccurrence)
+        let february = try XCTUnwrap(calendar.dateInterval(of: .month, for: lastOccurrence))
+        let march = try XCTUnwrap(calendar.dateInterval(of: .month, for: february.end))
+        let februaryOccurrences = RecurringTransactionResolver.transactions(in: february, from: [source], calendar: calendar)
+        let marchOccurrences = RecurringTransactionResolver.transactions(in: march, from: [source], calendar: calendar)
+
+        XCTAssertEqual(februaryOccurrences.map(\.date), [lastOccurrence])
+        XCTAssertEqual(februaryOccurrences.compactMap(\.recurringSourceId), [source.id])
+        XCTAssertTrue(marchOccurrences.isEmpty)
+    }
+
     func testDashboardMemberFilterAttributesIncomeAndSplitSharesToMember() {
         let regularExpense = BudgetMateTestFixtures.expense(amount: 50, payerId: BudgetMateTestFixtures.aliceMemberID)
         let splitExpense = BudgetMateTestFixtures.customSplitExpense(amount: 90, payerId: BudgetMateTestFixtures.aliceMemberID)
@@ -225,6 +306,254 @@ final class DashboardCharacterizationTests: XCTestCase {
         XCTAssertEqual(amounts[BudgetMateTestFixtures.aliceMemberID] ?? 0, 3.34, accuracy: 0.001)
         XCTAssertEqual(amounts[BudgetMateTestFixtures.carolMemberID] ?? 0, 3.33, accuracy: 0.001)
         XCTAssertEqual(resolved.reduce(0) { $0 + $1.amount }, 10.01, accuracy: 0.001)
+    }
+
+    func testExcludedPayerEqualSplitSurvivesCreateEditAndReload() throws {
+        let store = try makeSplitTestStore()
+        let locale = Locale(identifier: "en_US_POSIX")
+        let payerId = BudgetMateTestFixtures.aliceMemberID
+        let budgetScope = BudgetMateTestFixtures.sharedBudgetID.uuidString
+        let draft = AddTransactionViewModel()
+        draft.title = "Dinner"
+        draft.amountText = "10.01"
+        draft.date = BudgetMateTestFixtures.referenceDate
+        draft.isSplit = true
+        draft.participants = [BudgetMateTestFixtures.carolMemberID, BudgetMateTestFixtures.bobMemberID]
+
+        let created = try draft.insertTransaction(
+            in: store.mainContext,
+            payerId: payerId,
+            createdByUserId: BudgetMateTestFixtures.aliceUserID,
+            ownerUserId: budgetScope,
+            currencyCode: "USD",
+            locale: locale
+        )
+        created.id = BudgetMateTestFixtures.equalSplitTransactionID
+        created.createdAt = BudgetMateTestFixtures.referenceDate
+        for split in created.splits {
+            split.id = split.memberId == BudgetMateTestFixtures.bobMemberID
+                ? BudgetMateTestFixtures.firstSplitID : BudgetMateTestFixtures.secondSplitID
+        }
+        try store.mainContext.save()
+
+        let editContext = ModelContext(store)
+        let beforeEdit = try XCTUnwrap(editContext.fetch(FetchDescriptor<BudgetMate.Transaction>()).first)
+        assertExcludedPayerSharesAndReimbursements(beforeEdit)
+        let originalSplitIDs = Set(beforeEdit.splits.map(\.id))
+        let edit = AddTransactionViewModel(transaction: beforeEdit, locale: locale)
+        edit.title = "Edited dinner"
+        edit.splitMethod = .equally
+        try edit.updateTransaction(
+            beforeEdit,
+            in: editContext,
+            payerId: payerId,
+            ownerUserId: budgetScope,
+            currencyCode: "USD",
+            locale: locale
+        )
+        try editContext.save()
+
+        let reloadContext = ModelContext(store)
+        let transactions = try reloadContext.fetch(FetchDescriptor<BudgetMate.Transaction>())
+        XCTAssertEqual(transactions.count, 1)
+        let reloaded = try XCTUnwrap(transactions.first)
+        XCTAssertEqual(reloaded.id, BudgetMateTestFixtures.equalSplitTransactionID)
+        XCTAssertEqual(reloaded.title, "Edited dinner")
+        XCTAssertEqual(reloaded.ownerUserId, budgetScope)
+        XCTAssertEqual(reloaded.createdByUserId, BudgetMateTestFixtures.aliceUserID)
+        XCTAssertEqual(reloaded.date, BudgetMateTestFixtures.referenceDate)
+        XCTAssertTrue(reloaded.needsSync)
+        let persistedSplits = try reloadContext.fetch(FetchDescriptor<TransactionSplit>())
+        XCTAssertEqual(persistedSplits.count, 2)
+        XCTAssertTrue(originalSplitIDs.isDisjoint(with: persistedSplits.map(\.id)))
+        assertExcludedPayerSharesAndReimbursements(reloaded)
+    }
+
+    private func assertExcludedPayerSharesAndReimbursements(
+        _ transaction: BudgetMate.Transaction,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let payerId = BudgetMateTestFixtures.aliceMemberID
+        let ids = [BudgetMateTestFixtures.bobMemberID, BudgetMateTestFixtures.carolMemberID]
+        XCTAssertEqual(transaction.createdByMemberId, payerId, file: file, line: line)
+        XCTAssertEqual(transaction.amountMinorUnits, 1_001, file: file, line: line)
+        XCTAssertEqual(transaction.currencyCode, "USD", file: file, line: line)
+        let shares = transaction.splits.sorted { $0.memberId.uuidString < $1.memberId.uuidString }
+        XCTAssertEqual(shares.map(\.memberId), ids, file: file, line: line)
+        XCTAssertEqual(shares.compactMap(\.amountMinorUnits), [501, 500], file: file, line: line)
+        XCTAssertEqual(shares.compactMap(\.amountMinorUnits).reduce(0, +), 1_001, file: file, line: line)
+        XCTAssertEqual(shares.compactMap(\.currencyCode), ["USD", "USD"], file: file, line: line)
+
+        let reimbursements = DashboardViewModel.settlementsResult(
+            splitExpenses: [transaction],
+            members: [BudgetMateTestFixtures.alice, BudgetMateTestFixtures.bob, BudgetMateTestFixtures.carol],
+            currencyCode: "USD"
+        )
+        let suggestions = reimbursements.suggestions.sorted { $0.from.id.uuidString < $1.from.id.uuidString }
+        XCTAssertEqual(suggestions.map(\.from.id), ids, file: file, line: line)
+        XCTAssertEqual(suggestions.map(\.to.id), [payerId, payerId], file: file, line: line)
+        XCTAssertEqual(suggestions.map(\.amountMinorUnits), [501, 500], file: file, line: line)
+        XCTAssertTrue(reimbursements.anomalies.isEmpty, file: file, line: line)
+    }
+
+    func testParticipatingPayerTakesRemainderBeforeEarlierUUID() throws {
+        let store = try makeSplitTestStore()
+        let draft = AddTransactionViewModel()
+        draft.title = "Dinner"
+        draft.amountText = "10.01"
+        draft.date = BudgetMateTestFixtures.referenceDate
+        draft.isSplit = true
+        draft.participants = [BudgetMateTestFixtures.bobMemberID, BudgetMateTestFixtures.carolMemberID]
+        let payerId = BudgetMateTestFixtures.carolMemberID
+        let transaction = try draft.insertTransaction(
+            in: store.mainContext,
+            payerId: payerId,
+            createdByUserId: BudgetMateTestFixtures.carolUserID,
+            ownerUserId: BudgetMateTestFixtures.sharedBudgetID.uuidString,
+            currencyCode: "USD",
+            locale: Locale(identifier: "en_US_POSIX")
+        )
+
+        XCTAssertEqual(transaction.createdByMemberId, payerId)
+        XCTAssertEqual(transaction.splits.first { $0.memberId == payerId }?.amountMinorUnits, 501)
+        XCTAssertEqual(transaction.splits.first { $0.memberId == BudgetMateTestFixtures.bobMemberID }?.amountMinorUnits, 500)
+    }
+
+    func testInvalidSplitPreparationLeavesExistingSharesAndRejectsCreate() throws {
+        let store = try makeSplitTestStore()
+        let context = store.mainContext
+        let original = BudgetMateTestFixtures.equalSplitExpense(amount: 10)
+        context.insert(original)
+        try context.save()
+
+        let locale = Locale(identifier: "en_US_POSIX")
+        let edit = AddTransactionViewModel(transaction: original, locale: locale)
+        edit.title = "Unsaved edit"
+        let originalShareIDs = Set(original.splits.map(\.id))
+        let budgetScope = BudgetMateTestFixtures.sharedBudgetID.uuidString
+        let payerId = BudgetMateTestFixtures.aliceMemberID
+        let bobId = BudgetMateTestFixtures.bobMemberID
+
+        let invalidSplits: [(method: SplitMethod, total: String, amounts: [UUID: String])] = [
+            (.custom, "10.01", [payerId: "10.01"]),
+            (.custom, "10.01", [payerId: "10.01", bobId: "0.00"]),
+            (.custom, "10.01", [payerId: "5.00", bobId: "5.00"]),
+            (.equally, "0.01", [:])
+        ]
+        for invalid in invalidSplits {
+            edit.splitMethod = invalid.method
+            edit.amountText = invalid.total
+            edit.customAmounts = invalid.amounts
+            XCTAssertFalse(edit.canSave(currencyCode: "USD", locale: locale))
+            let message = try XCTUnwrap(edit.splitValidationMessage(currencyCode: "USD", locale: locale))
+            XCTAssertThrowsError(try edit.updateTransaction(
+                original, in: context, payerId: payerId, ownerUserId: budgetScope, currencyCode: "USD", locale: locale
+            )) { error in
+                XCTAssertEqual(error.localizedDescription, message)
+            }
+            XCTAssertThrowsError(try edit.insertTransaction(
+                in: context, payerId: payerId, createdByUserId: nil, ownerUserId: budgetScope, currencyCode: "USD", locale: locale
+            ))
+            XCTAssertFalse(context.hasChanges)
+            XCTAssertEqual(original.title, "Dinner")
+            XCTAssertEqual(original.amount, 10)
+            XCTAssertEqual(Set(original.splits.map(\.id)), originalShareIDs)
+            XCTAssertEqual(edit.title, "Unsaved edit")
+            XCTAssertEqual(edit.amountText, invalid.total)
+            XCTAssertEqual(edit.customAmounts, invalid.amounts)
+            XCTAssertTrue(edit.isSplit)
+        }
+
+        try context.save()
+        let reloadContext = ModelContext(store)
+        let transactions = try reloadContext.fetch(FetchDescriptor<BudgetMate.Transaction>())
+        XCTAssertEqual(transactions.count, 1)
+        let reloaded = try XCTUnwrap(transactions.first)
+        XCTAssertEqual(reloaded.title, "Dinner")
+        XCTAssertEqual(reloaded.amount, 10)
+        XCTAssertEqual(reloaded.splits.map(\.amount), [5, 5])
+        XCTAssertEqual(Set(reloaded.splits.map(\.id)), originalShareIDs)
+        XCTAssertEqual(try reloadContext.fetchCount(FetchDescriptor<TransactionSplit>()), 2)
+    }
+
+    func testIntentionalUnsplitCreationAndEditIgnoreStaleSplitInputs() throws {
+        let store = try makeSplitTestStore()
+        let context = store.mainContext
+        let original = BudgetMateTestFixtures.equalSplitExpense(amount: 10)
+        context.insert(original)
+        try context.save()
+
+        let locale = Locale(identifier: "en_US_POSIX")
+        let draft = AddTransactionViewModel(transaction: original, locale: locale)
+        draft.title = "Unsplit dinner"
+        draft.amountText = "10.01"
+        draft.isSplit = false
+        draft.customAmounts.removeAll()
+        let budgetScope = BudgetMateTestFixtures.sharedBudgetID.uuidString
+        let payerId = BudgetMateTestFixtures.aliceMemberID
+        let created = try draft.insertTransaction(
+            in: context, payerId: payerId, createdByUserId: nil, ownerUserId: budgetScope, currencyCode: "USD", locale: locale
+        )
+        created.id = BudgetMateTestFixtures.expenseTransactionID
+        created.createdAt = BudgetMateTestFixtures.referenceDate
+        try draft.updateTransaction(
+            original, in: context, payerId: payerId, ownerUserId: budgetScope, currencyCode: "USD", locale: locale
+        )
+        try context.save()
+
+        let reloadContext = ModelContext(store)
+        let transactions = try reloadContext.fetch(FetchDescriptor<BudgetMate.Transaction>())
+        XCTAssertEqual(transactions.count, 2)
+        XCTAssertEqual(transactions.map(\.createdByMemberId), [payerId, payerId])
+        XCTAssertEqual(transactions.compactMap(\.amountMinorUnits), [1_001, 1_001])
+        XCTAssertTrue(transactions.allSatisfy { !$0.isSplit })
+        XCTAssertEqual(try reloadContext.fetchCount(FetchDescriptor<TransactionSplit>()), 0)
+    }
+
+    func testCustomEditUsesPersistedYenPrecisionAndEnteredShares() throws {
+        let store = try makeSplitTestStore()
+        let context = store.mainContext
+        let original = BudgetMateTestFixtures.customSplitExpense(amount: 100)
+        original.amountMinorUnits = 101
+        original.currencyCode = "JPY"
+        let payerId = BudgetMateTestFixtures.aliceMemberID
+        for split in original.splits {
+            split.amountMinorUnits = split.memberId == payerId ? 41 : 60
+            split.currencyCode = "JPY"
+        }
+        context.insert(original)
+        try context.save()
+
+        let locale = Locale(identifier: "en_US_POSIX")
+        let edit = AddTransactionViewModel(transaction: original, locale: locale)
+        XCTAssertEqual(edit.amountText, "101")
+        XCTAssertEqual(edit.customAmountText(for: payerId), "41")
+        XCTAssertEqual(edit.customAmountText(for: BudgetMateTestFixtures.bobMemberID), "60")
+        try edit.updateTransaction(
+            original,
+            in: context,
+            payerId: payerId,
+            ownerUserId: BudgetMateTestFixtures.sharedBudgetID.uuidString,
+            currencyCode: "JPY",
+            locale: locale
+        )
+        try context.save()
+
+        let reloadContext = ModelContext(store)
+        let reloaded = try XCTUnwrap(reloadContext.fetch(FetchDescriptor<BudgetMate.Transaction>()).first)
+        XCTAssertEqual(reloaded.amountMinorUnits, 101)
+        XCTAssertEqual(reloaded.currencyCode, "JPY")
+        let shares = reloaded.splits.sorted { $0.memberId.uuidString < $1.memberId.uuidString }
+        XCTAssertEqual(shares.map(\.memberId), [payerId, BudgetMateTestFixtures.bobMemberID])
+        XCTAssertEqual(shares.compactMap(\.amountMinorUnits), [41, 60])
+        XCTAssertEqual(shares.compactMap(\.currencyCode), ["JPY", "JPY"])
+    }
+
+    private func makeSplitTestStore() throws -> ModelContainer {
+        let schema = BudgetMateSchema.current
+        let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        return try ModelContainer(for: schema, configurations: [configuration])
     }
 
     func testExactMoneyLocalTransactionAndSplitMaterialization() throws {

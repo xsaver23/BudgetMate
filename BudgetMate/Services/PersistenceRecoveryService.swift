@@ -116,6 +116,9 @@ enum PersistenceRecoveryError: Error, LocalizedError {
     case legacySurfaceNotFound
     case legacyMetadataReviewRequired
     case legacyMetadataMismatch
+    /// SQLite itself reported that the file is corrupt or not a database.
+    /// Never used for readable metadata that merely contradicts itself.
+    case storeUnreadable
     case fileSystemFailure
     case interruptedReplacement
 
@@ -141,6 +144,8 @@ enum PersistenceRecoveryError: Error, LocalizedError {
             return "Recovery is blocked until legacy sync metadata is reviewed. The local store was left untouched."
         case .legacyMetadataMismatch:
             return "Legacy sync metadata could not be reconciled without risking local data."
+        case .storeUnreadable:
+            return "The local store is unreadable. It can be copied for support, but not restored or reset."
         case .fileSystemFailure, .interruptedReplacement:
             return "Local-data recovery stopped safely without discarding the current store."
         }
@@ -237,9 +242,21 @@ private final class LegacySQLiteReader {
         }
         guard result == SQLITE_OK, let opened else {
             if let opened { sqlite3_close(opened) }
-            throw PersistenceRecoveryError.legacyMetadataMismatch
+            throw LegacySQLiteReader.failure(forResultCode: result)
         }
         database = opened
+    }
+
+    /// Only SQLite's own corruption verdicts identify an unreadable store.
+    /// Busy, permission, I/O, unsupported-format and every other result stay
+    /// ambiguous and keep failing closed as a metadata mismatch.
+    private static func failure(forResultCode code: Int32) -> PersistenceRecoveryError {
+        switch code & 0xFF {
+        case SQLITE_CORRUPT, SQLITE_NOTADB:
+            return .storeUnreadable
+        default:
+            return .legacyMetadataMismatch
+        }
     }
 
     deinit {
@@ -303,7 +320,7 @@ private final class LegacySQLiteReader {
             sqlite3_prepare_v2(database, sqlPointer, -1, &statement, nil)
         }
         guard prepareResult == SQLITE_OK, let statement else {
-            throw PersistenceRecoveryError.legacyMetadataMismatch
+            throw Self.failure(forResultCode: prepareResult)
         }
         defer { sqlite3_finalize(statement) }
 
@@ -312,7 +329,7 @@ private final class LegacySQLiteReader {
             let step = sqlite3_step(statement)
             if step == SQLITE_DONE { return result }
             guard step == SQLITE_ROW else {
-                throw PersistenceRecoveryError.legacyMetadataMismatch
+                throw Self.failure(forResultCode: step)
             }
             var row: [String: LegacySQLiteValue] = [:]
             for index in 0..<sqlite3_column_count(statement) {
@@ -434,6 +451,37 @@ final class PersistenceRecoveryService {
         reason: String,
         failureCode: String = "persistence-open-failed"
     ) throws -> PersistenceArchiveResult {
+        try publishSupportArchive(
+            for: descriptor,
+            reason: reason,
+            failureCode: failureCode,
+            isSupportOnly: false
+        )
+    }
+
+    /// Copies a store already identified as `storeUnreadable` so support can
+    /// inspect it. The copy is never opened by SwiftData, must match the source
+    /// byte for byte, and is always published as unverified, so it can never
+    /// authorize restore or reset.
+    func createSupportOnlyArchive(
+        for descriptor: PersistenceStoreDescriptor,
+        reason: String,
+        failureCode: String
+    ) throws -> PersistenceArchiveResult {
+        try publishSupportArchive(
+            for: descriptor,
+            reason: reason,
+            failureCode: failureCode,
+            isSupportOnly: true
+        )
+    }
+
+    private func publishSupportArchive(
+        for descriptor: PersistenceStoreDescriptor,
+        reason: String,
+        failureCode: String,
+        isSupportOnly: Bool
+    ) throws -> PersistenceArchiveResult {
         guard !descriptor.isStoredInMemoryOnly else { throw PersistenceRecoveryError.notFileBacked }
         guard fileManager.fileExists(atPath: descriptor.storeURL.path) else {
             throw PersistenceRecoveryError.storeMissing
@@ -448,7 +496,7 @@ final class PersistenceRecoveryService {
         let sourceArtifactFingerprint = try artifactFingerprint(for: artifacts)
 
         try makeProtectedDirectory(archiveDirectory)
-        let archiveName = "BudgetMate-" + String(Int(Date().timeIntervalSince1970)) + "-" + UUID().uuidString + ".budgetmatearchive"
+        let archiveName = (isSupportOnly ? "BudgetMate-SupportOnly-" : "BudgetMate-") + String(Int(Date().timeIntervalSince1970)) + "-" + UUID().uuidString + ".budgetmatearchive"
         let temporaryArchive = archiveDirectory.appendingPathComponent(
             "." + archiveName + ".partial",
             isDirectory: true
@@ -477,10 +525,28 @@ final class PersistenceRecoveryService {
 
         let primary = try requirePrimary(in: artifacts)
         let stagedPrimary = payloadDirectory.appendingPathComponent(primary.targetRelativePath)
-        let stagedSnapshot = try? validateStore(
-            at: stagedPrimary,
-            schemaVersion: descriptor.schemaVersion
-        )
+        let stagedSnapshot: PersistenceStoreSnapshot?
+        if isSupportOnly {
+            let payloadArtifacts = artifacts.map { artifact in
+                PersistenceArchiveArtifact(
+                    sourceURL: payloadDirectory.appendingPathComponent(artifact.targetRelativePath),
+                    targetRelativePath: artifact.targetRelativePath,
+                    kind: artifact.kind
+                )
+            }
+            // Collect again so a sidecar that appeared mid-copy is also caught.
+            let currentArtifacts = try collectArtifacts(for: descriptor)
+            guard try artifactFingerprint(for: payloadArtifacts) == sourceArtifactFingerprint,
+                  try artifactFingerprint(for: currentArtifacts) == sourceArtifactFingerprint else {
+                throw PersistenceRecoveryError.checksumMismatch
+            }
+            stagedSnapshot = nil
+        } else {
+            stagedSnapshot = try? validateStore(
+                at: stagedPrimary,
+                schemaVersion: descriptor.schemaVersion
+            )
+        }
         let isRestorable = stagedSnapshot != nil
         let manifestFiles = try artifacts.flatMap { artifact in
             try filesForManifest(
@@ -508,12 +574,14 @@ final class PersistenceRecoveryService {
             files: sortedManifestFiles,
             snapshot: stagedSnapshot,
             sanitizedDiagnostics: PersistenceSanitizedDiagnostics(
-                operation: "create-support-archive",
+                operation: isSupportOnly ? "create-support-only-archive" : "create-support-archive",
                 failureCode: sanitizedReason(failureCode),
                 storeFilename: descriptor.storeURL.lastPathComponent,
-                message: isRestorable
-                    ? "The local store was copied and validated before publication."
-                    : "The local store was copied, but validation did not succeed."
+                message: isSupportOnly
+                    ? "Support only. The local store is unreadable; this copy cannot be used for restore or reset."
+                    : isRestorable
+                        ? "The local store was copied and validated before publication."
+                        : "The local store was copied, but validation did not succeed."
             ),
             legacyMetadataStatus: nil
         )
@@ -729,22 +797,27 @@ final class PersistenceRecoveryService {
             throw PersistenceRecoveryError.incompleteArchive
         }
         let payloadPath = archiveURL.appendingPathComponent(primary.relativePath)
-        guard let actualSnapshot = try? validateStore(
-            at: payloadPath,
-            schemaVersion: manifest.schemaVersion
-        ),
-              actualSnapshot == expectedSnapshot else {
-            throw PersistenceRecoveryError.storeValidationFailed
+        // Opening a SQLite store via SwiftData can rewrite its shared-memory
+        // sidecar. Neither snapshot validation nor metadata verification may
+        // touch the sealed payload, even on a failed validation.
+        try withIsolatedStore(at: payloadPath) { copy in
+            let snapshot: PersistenceStoreSnapshot?
+            switch manifest.schemaVersion {
+            case Self.legacySchemaVersion: snapshot = try? validateLegacyStore(at: copy)
+            case BudgetMateSchema.currentVersionString: snapshot = try? validateCurrentStore(at: copy)
+            default: throw PersistenceRecoveryError.unsupportedArchive
+            }
+            guard snapshot == expectedSnapshot else { throw PersistenceRecoveryError.storeValidationFailed }
+            try validateLegacyMetadataPayloadIfPresent(
+                manifest: manifest,
+                archiveURL: archiveURL,
+                primaryURL: copy
+            )
         }
-        try validateLegacyMetadataPayloadIfPresent(
-            manifest: manifest,
-            archiveURL: archiveURL,
-            primaryURL: payloadPath
-        )
         return PersistenceArchiveVerification(
             archiveURL: archiveURL,
             manifest: manifest,
-            snapshot: actualSnapshot
+            snapshot: expectedSnapshot
         )
     }
 
@@ -846,6 +919,13 @@ final class PersistenceRecoveryService {
         metadata: LegacyMetadataCapture,
         reviewedResolution: PersistenceLegacyMetadataResolution?
     ) throws -> LegacyRecoveryFinancialSnapshot {
+        // Legacy IDs carry no uniqueness constraint. Duplicates make the
+        // metadata mapping contradictory and would trap the lookups below.
+        for rows in [metadata.transactionRows, metadata.settlementRows] {
+            guard Set(rows.map(\.stableID)).count == rows.count else {
+                throw PersistenceRecoveryError.legacyMetadataMismatch
+            }
+        }
         let configuration = ModelConfiguration(
             "BudgetMateLegacyRecoveryV3",
             schema: BudgetMateSchema.current,
@@ -1766,7 +1846,7 @@ final class PersistenceRecoveryService {
         schemaVersion: String = BudgetMateSchema.currentVersionString
     ) throws -> PersistenceStoreSnapshot {
         if schemaVersion == Self.legacySchemaVersion {
-            return try validateLegacyStoreOnIsolatedCopy(at: storeURL)
+            return try withIsolatedStore(at: storeURL) { try validateLegacyStore(at: $0) }
         }
         guard schemaVersion == BudgetMateSchema.currentVersionString else {
             throw PersistenceRecoveryError.unsupportedArchive
@@ -1809,12 +1889,12 @@ final class PersistenceRecoveryService {
         )
     }
 
-    private func validateLegacyStoreOnIsolatedCopy(at storeURL: URL) throws -> PersistenceStoreSnapshot {
+    private func withIsolatedStore<T>(at storeURL: URL, validate: (URL) throws -> T) throws -> T {
         let isolatedDirectory = fileManager.temporaryDirectory.appendingPathComponent(
-            "BudgetMateV1Validation-" + UUID().uuidString,
+            "BudgetMateValidation-" + UUID().uuidString,
             isDirectory: true
         )
-        try fileManager.createDirectory(at: isolatedDirectory, withIntermediateDirectories: true)
+        try makeProtectedDirectory(isolatedDirectory)
         defer { try? fileManager.removeItem(at: isolatedDirectory) }
 
         let primaryName = storeURL.lastPathComponent
@@ -1836,7 +1916,7 @@ final class PersistenceRecoveryService {
             )
         }
 
-        return try validateLegacyStore(at: isolatedDirectory.appendingPathComponent(primaryName))
+        return try validate(isolatedDirectory.appendingPathComponent(primaryName))
     }
 
     private func validateLegacyStore(at storeURL: URL) throws -> PersistenceStoreSnapshot {

@@ -3274,3 +3274,15 @@ textarea::placeholder {
     gap: 9px;
   }
 }
+
+.conflict-list {
+  background: var(--amber-tint);
+  border-color: var(--amber-border);
+  overflow-wrap: anywhere;
+}
+.conflict-list p { margin: 0.45rem 0; }
+.conflict-list summary { cursor: pointer; padding: 0.5rem 0; }
+.conflict-review { border-top: 1px solid var(--amber-border); }
+.conflict-review > summary { font-weight: 700; }
+.conflict-review pre { white-space: pre-wrap; max-height: 14rem; overflow: auto; }
+.conflict-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; padding: 0.5rem 0; }
