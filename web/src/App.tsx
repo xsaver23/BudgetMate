@@ -360,6 +360,41 @@ function App() {
   const syncModeRef = useRef<SyncMode>(syncMode);
   const settingsWrites = useRef(new Map<string, PendingSettingsWrite>());
   const addTransactionButtonRef = useRef<HTMLButtonElement | null>(null);
+  const toastTimerRef = useRef<number | undefined>(undefined);
+  const focusTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== undefined) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    if (focusTimerRef.current !== undefined) {
+      window.clearTimeout(focusTimerRef.current);
+    }
+  }, []);
+
+  function showToast(message: string, durationMs?: number) {
+    if (toastTimerRef.current !== undefined) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = undefined;
+    }
+    setToastMessage(message);
+    if (durationMs !== undefined) {
+      toastTimerRef.current = window.setTimeout(() => {
+        toastTimerRef.current = undefined;
+        setToastMessage("");
+      }, durationMs);
+    }
+  }
+
+  function focusAddTransactionButton() {
+    if (focusTimerRef.current !== undefined) {
+      window.clearTimeout(focusTimerRef.current);
+    }
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = undefined;
+      addTransactionButtonRef.current?.focus();
+    }, 0);
+  }
 
   useEffect(() => {
     const updateOnlineState = () => setIsOnline(navigator.onLine);
@@ -606,6 +641,7 @@ function App() {
         }
       }
       if (!nextSession) {
+        setConflicts([]);
         setPendingInvites([]);
         setVerifiedCloudBudgetIds([]);
         setLastSyncedAt(null);
@@ -633,7 +669,7 @@ function App() {
   }, [activeStorageKey, canPersistState, state]);
 
   useEffect(() => {
-    const handleStorage = (event: StorageEvent) => {
+    const handleStorage = async (event: StorageEvent) => {
       if (event.storageArea !== window.localStorage) return;
       const user = sessionUser.current;
       if (syncModeRef.current === "cloud" && user && event.key === cloudSelectedBudgetStorageKey(user.id)) {
@@ -642,6 +678,16 @@ function App() {
           if (queuedCloudRefresh.current) queuedCloudRefresh.current.preferredBudgetId = undefined;
           cloudDataVersion.current += 1;
           setState(current => withAccessibleSelection(current, choice));
+        }
+        return;
+      }
+      if (syncModeRef.current === "cloud" && user && event.key === `budgetmate.gate-c-financial-outbox.v1:${user.id}`) {
+        try {
+          await refreshConflictList(user.id);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "Queued financial changes on this device are invalid.";
+          setCloudError(message);
+          setCloudMessage("Needs attention");
         }
         return;
       }
@@ -740,18 +786,39 @@ function App() {
     };
   }, [canUseCloud, session?.user.id]);
 
-  function refreshConflictList(userId: string) {
+  async function refreshConflictList(userId: string) {
+    const next = await listGateCConflicts(userId);
     if (sessionUser.current?.id === userId && syncModeRef.current === "cloud") {
-      setConflicts(listGateCConflicts(userId));
+      setConflicts(next);
     }
   }
 
-  function resolveConflict(conflict: GateCConflict, decision: GateCConflictResolution) {
+  async function resolveConflict(conflict: GateCConflict, decision: GateCConflictResolution): Promise<void> {
     const userId = sessionUser.current?.id;
     if (!userId || conflict.mutation.userId !== userId || syncModeRef.current !== "cloud" ||
-        !gateCFinancialWritesEnabled) return;
-    resolveGateCConflict(userId, conflict.mutation.parameters.p_client_mutation_id, decision);
-    refreshConflictList(userId);
+        !gateCFinancialWritesEnabled) {
+      throw new Error("This financial conflict cannot be resolved right now.");
+    }
+    try {
+      await resolveGateCConflict(userId, conflict.mutation.parameters.p_client_mutation_id, decision);
+    } catch (error) {
+      try {
+        await refreshConflictList(userId);
+      } catch {
+        // Keep the resolution error primary if reading the journal also fails.
+      }
+      const message = error instanceof Error ? error.message : "Unable to record this decision.";
+      if (sessionUser.current?.id === userId && syncModeRef.current === "cloud") {
+        setCloudError(message);
+        setCloudMessage("Needs attention");
+        showToast(message);
+      }
+      throw error;
+    }
+    if (sessionUser.current?.id !== userId || syncModeRef.current !== "cloud") {
+      return;
+    }
+    await refreshConflictList(userId);
     cloudDataVersion.current += 1;
     void reloadCloudState();
   }
@@ -798,12 +865,22 @@ function App() {
         const refreshVersion = cloudDataVersion.current;
         try {
           if (gateCFinancialWritesEnabled) {
-            const replayed = await replayGateCFinancialMutations(activeUser.id)
-              .finally(() => refreshConflictList(activeUser.id));
+            let replayed: Awaited<ReturnType<typeof replayGateCFinancialMutations>>;
+            try {
+              replayed = await replayGateCFinancialMutations(activeUser.id);
+            } catch (replayError) {
+              try {
+                await refreshConflictList(activeUser.id);
+              } catch {
+                // Keep the original replay error primary.
+              }
+              throw replayError;
+            }
+            await refreshConflictList(activeUser.id);
             if (replayed.length > 0) {
               setCloudMessage(`Saved ${replayed.length} pending financial ${replayed.length === 1 ? "change" : "changes"}`);
             }
-          } else if (pendingGateCFinancialMutations(activeUser.id).length > 0) {
+          } else if ((await pendingGateCFinancialMutations(activeUser.id)).length > 0) {
             setCloudMessage("Pending financial changes are deferred until this build is approved for Gate C writes.");
           }
 
@@ -898,7 +975,7 @@ function App() {
           const message = error instanceof Error ? error.message : "Cloud write failed.";
           setCloudError(message);
           setCloudMessage("Needs attention");
-          setToastMessage(message);
+          showToast(message);
         }
         return false;
       } finally {
@@ -921,16 +998,21 @@ function App() {
     return operation;
   }
 
-  function queueFinancialMutation(createMutation: () => QueuedGateCFinancialMutation) {
+  async function queueFinancialMutation(
+    createMutation: () => QueuedGateCFinancialMutation
+  ): Promise<{ ok: true } | { ok: false; message: string }> {
+    const userId = sessionUser.current?.id;
     try {
-      queueGateCFinancialMutation(createMutation());
-      return true;
+      await queueGateCFinancialMutation(createMutation());
+      return { ok: true };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Financial change could not be queued safely.";
-      setCloudError(message);
-      setCloudMessage("Needs attention");
-      setToastMessage(message);
-      return false;
+      if (!userId || sessionUser.current?.id === userId) {
+        setCloudError(message);
+        setCloudMessage("Needs attention");
+        showToast(message);
+      }
+      return { ok: false, message };
     }
   }
 
@@ -1023,12 +1105,12 @@ function App() {
     ];
   }
 
-  function commitCategoryChange(
+  async function commitCategoryChange(
     nextSettings: BudgetSettings,
     moveFrom: string | undefined,
     moveTo: string | undefined,
     successMessage: string
-  ): string | undefined {
+  ): Promise<string | undefined> {
     const affectedTransactions = moveFrom && moveTo
       ? budgetTransactions.filter((transaction) => transaction.category === moveFrom)
       : [];
@@ -1043,66 +1125,90 @@ function App() {
         const message = cloudFinancialWritesReadOnly
           ? gateCFinancialWritesReadOnlyMessage
           : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage;
-        setToastMessage(message);
+        showToast(message);
         return message;
       }
       if (syncMode === "cloud" && transaction.rowVersion === undefined) {
         const message = "Transaction is not ready to change safely. Refresh cloud data and try again.";
-        setToastMessage(message);
+        showToast(message);
         return message;
       }
     }
 
-    if (syncMode === "cloud") {
+    const isCloudWrite = syncModeRef.current === "cloud";
+    const targetUserId = financialMutationUserId;
+    const targetBudgetId = currentBudget.id;
+    const queuedTransactionIds: string[] = [];
+
+    if (isCloudWrite) {
       for (const transaction of changedTransactions) {
-        if (!queueFinancialMutation(() => buildTransactionGateCMutation(transaction, financialMutationUserId))) {
-          return "Financial change could not be queued safely.";
+        const queued = await queueFinancialMutation(() => buildTransactionGateCMutation(transaction, targetUserId));
+        if (!queued.ok) {
+          if (queuedTransactionIds.length > 0 && syncModeRef.current === "cloud" && sessionUser.current?.id === targetUserId) {
+            const queuedSet = new Set(queuedTransactionIds);
+            const changedById = new Map(changedTransactions.map((candidate) => [candidate.id, candidate]));
+            setState((current) => ({
+              ...current,
+              transactions: current.transactions.map((candidate) => {
+                if (candidate.budgetId !== targetBudgetId || !queuedSet.has(candidate.id)) {
+                  return candidate;
+                }
+                return { ...candidate, category: changedById.get(candidate.id)?.category ?? candidate.category };
+              })
+            }));
+            void runCloudMutation(() => replayGateCFinancialMutations(targetUserId).then(() => undefined));
+          }
+          return queued.message;
         }
+        queuedTransactionIds.push(transaction.id);
+      }
+      if (syncModeRef.current !== "cloud" || sessionUser.current?.id !== targetUserId) {
+        return "Signed-in session changed while saving category changes.";
       }
     }
 
-    const deferCloudSettingsWrite = syncMode === "cloud" && changedTransactions.length > 0;
+    const deferCloudSettingsWrite = isCloudWrite && changedTransactions.length > 0;
     updateSettings(nextSettings, !deferCloudSettingsWrite);
     if (changedTransactions.length > 0) {
       const changedById = new Map(changedTransactions.map((transaction) => [transaction.id, transaction]));
       setState((current) => ({
         ...current,
         transactions: current.transactions.map((transaction) => {
-          if (transaction.budgetId !== currentBudget.id || !changedById.has(transaction.id)) {
+          if (transaction.budgetId !== targetBudgetId || !changedById.has(transaction.id)) {
             return transaction;
           }
           return { ...transaction, category: changedById.get(transaction.id)?.category ?? transaction.category };
         })
       }));
-      if (syncMode === "cloud") {
+      if (isCloudWrite) {
         void runCloudMutation(async () => {
-          await replayGateCFinancialMutations(financialMutationUserId);
-          await upsertCloudSettings(nextSettings, financialMutationUserId);
+          await replayGateCFinancialMutations(targetUserId);
+          await upsertCloudSettings(nextSettings, targetUserId);
         }, "Category saved");
       }
     }
-    setToastMessage(successMessage);
+    showToast(successMessage);
     return undefined;
   }
 
-  function saveCategory(input: CategorySaveInput): string | undefined {
+  async function saveCategory(input: CategorySaveInput): Promise<string | undefined> {
     const displayName = input.displayName.trim();
     const categoryId = categoryIdFromDisplayName(displayName);
     if (!categoryId) {
       const message = "Enter a category name.";
-      setToastMessage(message);
+      showToast(message);
       return message;
     }
     if (input.oldCategoryId === "other" && categoryId !== "other") {
       const message = "Other cannot be renamed.";
-      setToastMessage(message);
+      showToast(message);
       return message;
     }
 
     const emoji = input.emoji?.trim() ?? "";
     if (emoji && !isSingleEmoji(emoji)) {
       const message = "Use one emoji for the category icon.";
-      setToastMessage(message);
+      showToast(message);
       return message;
     }
 
@@ -1115,7 +1221,7 @@ function App() {
     });
     if (duplicate) {
       const message = "That category already exists.";
-      setToastMessage(message);
+      showToast(message);
       return message;
     }
 
@@ -1137,10 +1243,10 @@ function App() {
     );
   }
 
-  function removeCategory(categoryId: string): string | undefined {
+  async function removeCategory(categoryId: string): Promise<string | undefined> {
     if (categoryId === "other") {
       const message = "Other cannot be removed.";
-      setToastMessage(message);
+      showToast(message);
       return message;
     }
     return commitCategoryChange(
@@ -1190,11 +1296,12 @@ function App() {
     });
   }
 
-  function addTransaction(form: TransactionFormState) {
+  async function addTransaction(form: TransactionFormState): Promise<string | undefined> {
     const decision = recordCapability(currentBudget.id, "create");
     if (!decision.isAllowed) {
-      setToastMessage(cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage);
-      return;
+      const message = cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage;
+      showToast(message);
+      return message;
     }
     const amount = normalizeAmount(Number(form.amount));
     const currencyCode = normalizedCurrencyCode(settings.currencyCode);
@@ -1211,11 +1318,13 @@ function App() {
       return;
     }
 
+    const isCloudWrite = syncModeRef.current === "cloud";
+    const targetUserId = financialMutationUserId;
     const transaction: BudgetTransaction = {
       id: makeId(),
       budgetId: currentBudget.id,
       userId: state.currentUserId,
-      createdByUserId: financialMutationUserId,
+      createdByUserId: targetUserId,
       title: form.title.trim(),
       amount,
       type: form.type,
@@ -1230,24 +1339,30 @@ function App() {
       splits
     };
 
-    if (syncMode === "cloud" && !queueFinancialMutation(() => buildTransactionGateCMutation(transaction, financialMutationUserId))) {
-      return;
+    if (isCloudWrite) {
+      const queued = await queueFinancialMutation(() => buildTransactionGateCMutation(transaction, targetUserId));
+      if (!queued.ok) {
+        return queued.message;
+      }
+      if (syncModeRef.current !== "cloud" || sessionUser.current?.id !== targetUserId) {
+        return "Signed-in session changed while saving this transaction.";
+      }
     }
 
     setState((current) => ({
       ...current,
       transactions: [transaction, ...current.transactions]
     }));
-    setToastMessage("Transaction saved on this device");
-    window.setTimeout(() => setToastMessage(""), 2600);
-    if (syncMode === "cloud") {
-      void runCloudMutation(() => replayGateCFinancialMutations(financialMutationUserId).then(() => undefined));
+    showToast("Transaction saved on this device", 2600);
+    if (isCloudWrite) {
+      void runCloudMutation(() => replayGateCFinancialMutations(targetUserId).then(() => undefined));
     }
     setIsAddingTransaction(false);
-    window.setTimeout(() => addTransactionButtonRef.current?.focus(), 0);
+    focusAddTransactionButton();
+    return undefined;
   }
 
-  function updateTransaction(source: BudgetTransaction, form: TransactionFormState) {
+  async function updateTransaction(source: BudgetTransaction, form: TransactionFormState): Promise<string | undefined> {
     const id = source.id;
     const conflict = editConflict(source, state.transactions.find(candidate => candidate.id === id));
     if (conflict) return conflict;
@@ -1259,8 +1374,9 @@ function App() {
     }
     const decision = transactionMutationDecision(source);
     if (!decision.isAllowed) {
-      setToastMessage(cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage);
-      return;
+      const message = cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage;
+      showToast(message);
+      return message;
     }
 
     const currencyCode = source.currencyCode ?? normalizedCurrencyCode(settings.currencyCode);
@@ -1278,6 +1394,8 @@ function App() {
       return;
     }
 
+    const isCloudWrite = syncModeRef.current === "cloud";
+    const targetUserId = financialMutationUserId;
     const updated: BudgetTransaction = {
       ...source,
       title: form.title.trim(),
@@ -1293,8 +1411,14 @@ function App() {
       splits
     };
 
-    if (syncMode === "cloud" && !queueFinancialMutation(() => buildTransactionGateCMutation(updated, financialMutationUserId))) {
-      return;
+    if (isCloudWrite) {
+      const queued = await queueFinancialMutation(() => buildTransactionGateCMutation(updated, targetUserId));
+      if (!queued.ok) {
+        return queued.message;
+      }
+      if (syncModeRef.current !== "cloud" || sessionUser.current?.id !== targetUserId) {
+        return "Signed-in session changed while saving this transaction.";
+      }
     }
 
     setState((current) => ({
@@ -1303,21 +1427,21 @@ function App() {
     }));
     setEditingTransaction(null);
     setSelectedTransaction(null);
-    setToastMessage("Transaction saved on this device");
-    window.setTimeout(() => setToastMessage(""), 2600);
-    if (syncMode === "cloud") {
-      void runCloudMutation(() => replayGateCFinancialMutations(financialMutationUserId).then(() => undefined));
+    showToast("Transaction saved on this device", 2600);
+    if (isCloudWrite) {
+      void runCloudMutation(() => replayGateCFinancialMutations(targetUserId).then(() => undefined));
     }
+    return undefined;
   }
 
-  function stopFutureOccurrences(id: string, occurrenceDate: string): boolean {
+  async function stopFutureOccurrences(id: string, occurrenceDate: string): Promise<boolean> {
     const source = state.transactions.find((candidate) => candidate.id === id);
     if (!source || !parseMonthlyRecurrence(source.recurrenceRule)) {
       return false;
     }
     const decision = transactionMutationDecision(source);
     if (!decision.isAllowed) {
-      setToastMessage(cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage);
+      showToast(cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage);
       return false;
     }
 
@@ -1330,9 +1454,17 @@ function App() {
       return false;
     }
 
+    const isCloudWrite = syncModeRef.current === "cloud";
+    const targetUserId = financialMutationUserId;
     const updated: BudgetTransaction = { ...source, recurrenceRule: buildMonthlyRecurrence(true, until) };
-    if (syncMode === "cloud" && !queueFinancialMutation(() => buildTransactionGateCMutation(updated, financialMutationUserId))) {
-      return false;
+    if (isCloudWrite) {
+      const queued = await queueFinancialMutation(() => buildTransactionGateCMutation(updated, targetUserId));
+      if (!queued.ok) {
+        return false;
+      }
+      if (syncModeRef.current !== "cloud" || sessionUser.current?.id !== targetUserId) {
+        return false;
+      }
     }
 
     setState((current) => ({
@@ -1340,31 +1472,30 @@ function App() {
       transactions: current.transactions.map((candidate) => candidate.id === id ? updated : candidate)
     }));
     setSelectedTransaction(null);
-    setToastMessage("Recurring series updated");
-    window.setTimeout(() => setToastMessage(""), 2600);
-    if (syncMode === "cloud") {
-      void runCloudMutation(() => replayGateCFinancialMutations(financialMutationUserId).then(() => undefined));
+    showToast("Recurring series updated", 2600);
+    if (isCloudWrite) {
+      void runCloudMutation(() => replayGateCFinancialMutations(targetUserId).then(() => undefined));
     }
     return true;
   }
 
   function closeTransactionDialog() {
     setIsAddingTransaction(false);
-    window.setTimeout(() => addTransactionButtonRef.current?.focus(), 0);
+    focusAddTransactionButton();
   }
 
   function closeEditTransactionDialog() {
     setEditingTransaction(null);
   }
 
-  function deleteTransaction(id: string): boolean {
+  async function deleteTransaction(id: string): Promise<boolean> {
     const transaction = state.transactions.find((candidate) => candidate.id === id);
     if (!transaction) {
       return false;
     }
     const decision = transactionMutationDecision(transaction);
     if (!decision.isAllowed) {
-      setToastMessage(cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage);
+      showToast(cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage);
       return false;
     }
     const deleteMessage = transaction.recurrenceRule?.startsWith("monthly")
@@ -1374,72 +1505,90 @@ function App() {
       return false;
     }
 
-    if (syncMode === "cloud" && !queueFinancialMutation(() => buildTransactionDeleteGateCMutation(transaction, financialMutationUserId))) {
-      return false;
+    const isCloudWrite = syncModeRef.current === "cloud";
+    const targetUserId = financialMutationUserId;
+    if (isCloudWrite) {
+      const queued = await queueFinancialMutation(() => buildTransactionDeleteGateCMutation(transaction, targetUserId));
+      if (!queued.ok) {
+        return false;
+      }
+      if (syncModeRef.current !== "cloud" || sessionUser.current?.id !== targetUserId) {
+        return false;
+      }
     }
 
     setState((current) => ({
       ...current,
-      transactions: current.transactions.filter((transaction) => transaction.id !== id)
+      transactions: current.transactions.filter((candidate) => candidate.id !== id)
     }));
 
-    if (syncMode === "cloud") {
-      void runCloudMutation(() => replayGateCFinancialMutations(financialMutationUserId).then(() => undefined));
+    if (isCloudWrite) {
+      void runCloudMutation(() => replayGateCFinancialMutations(targetUserId).then(() => undefined));
     }
     return true;
   }
 
-  function deleteSettlement(id: string): boolean {
+  async function deleteSettlement(id: string): Promise<boolean> {
     const settlement = state.settlements.find((candidate) => candidate.id === id);
     if (!settlement) {
       return false;
     }
     const decision = settlementMutationDecision(settlement);
     if (!decision.isAllowed) {
-      setToastMessage(cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage);
+      showToast(cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage);
       return false;
     }
     if (!window.confirm("Delete this settlement record? The associated payment will no longer reduce the household balance.")) {
       return false;
     }
 
-    if (syncMode === "cloud" && !queueFinancialMutation(() => buildSettlementDeleteGateCMutation(settlement, financialMutationUserId))) {
-      return false;
+    const isCloudWrite = syncModeRef.current === "cloud";
+    const targetUserId = financialMutationUserId;
+    if (isCloudWrite) {
+      const queued = await queueFinancialMutation(() => buildSettlementDeleteGateCMutation(settlement, targetUserId));
+      if (!queued.ok) {
+        return false;
+      }
+      if (syncModeRef.current !== "cloud" || sessionUser.current?.id !== targetUserId) {
+        return false;
+      }
     }
 
     setState((current) => ({
       ...current,
       settlements: current.settlements.filter((candidate) => candidate.id !== id)
     }));
-    if (syncMode === "cloud") {
-      void runCloudMutation(() => replayGateCFinancialMutations(financialMutationUserId).then(() => undefined), "Settlement deleted");
+    if (isCloudWrite) {
+      void runCloudMutation(() => replayGateCFinancialMutations(targetUserId).then(() => undefined), "Settlement deleted");
     }
     return true;
   }
 
-  function settleBalance(suggestion: ReturnType<typeof settlementSuggestions>[number]) {
+  async function settleBalance(suggestion: ReturnType<typeof settlementSuggestions>[number]): Promise<boolean> {
     const decision = recordCapability(currentBudget.id, "create");
     if (!decision.isAllowed) {
-      setToastMessage(cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage);
-      return;
+      showToast(cloudFinancialWritesReadOnly ? gateCFinancialWritesReadOnlyMessage : decision.readOnlyMessage ?? sharedRecordMutationReadOnlyMessage);
+      return false;
     }
     const settlementCurrencyCode = normalizedCurrencyCode(settings.currencyCode);
     const settlementAmountMinorUnits = amountMinorUnits(suggestion.amount, settlementCurrencyCode);
     if (settlementAmountMinorUnits === undefined) {
-      setToastMessage("This settlement amount could not be recorded safely.");
-      return;
+      showToast("This settlement amount could not be recorded safely.");
+      return false;
     }
     const settlementAmount = amountFromMinorUnits(settlementAmountMinorUnits, settlementCurrencyCode);
     if (!window.confirm(`Record that ${suggestion.from.displayName} paid ${suggestion.to.displayName} ${formatMoney(settlementAmount, settlementCurrencyCode)}? This records a payment in your household history.`)) {
-      return;
+      return false;
     }
 
+    const isCloudWrite = syncModeRef.current === "cloud";
+    const targetUserId = financialMutationUserId;
     const settlementDate = localNoonISOString(localDateKey()) ?? new Date().toISOString();
     const settlement: Settlement = {
       id: makeId(),
       budgetId: currentBudget.id,
       userId: state.currentUserId,
-      createdByUserId: financialMutationUserId,
+      createdByUserId: targetUserId,
       fromMemberId: suggestion.from.id,
       toMemberId: suggestion.to.id,
       amount: settlementAmount,
@@ -1448,17 +1597,24 @@ function App() {
       date: settlementDate
     };
 
-    if (syncMode === "cloud" && !queueFinancialMutation(() => buildSettlementGateCMutation(settlement, financialMutationUserId))) {
-      return;
+    if (isCloudWrite) {
+      const queued = await queueFinancialMutation(() => buildSettlementGateCMutation(settlement, targetUserId));
+      if (!queued.ok) {
+        return false;
+      }
+      if (syncModeRef.current !== "cloud" || sessionUser.current?.id !== targetUserId) {
+        return false;
+      }
     }
 
     setState((current) => ({
       ...current,
       settlements: [...current.settlements, settlement]
     }));
-    if (syncMode === "cloud") {
-      void runCloudMutation(() => replayGateCFinancialMutations(financialMutationUserId).then(() => undefined), "Settlement saved");
+    if (isCloudWrite) {
+      void runCloudMutation(() => replayGateCFinancialMutations(targetUserId).then(() => undefined), "Settlement saved");
     }
+    return true;
   }
 
   function addMember(name: string, email: string) {
@@ -1589,6 +1745,7 @@ function App() {
       await signOut();
       activeUserId.current = null;
       sessionUser.current = null;
+      setConflicts([]);
       setVerifiedCloudBudgetIds([]);
       setLastSyncedAt(null);
       const nextSyncMode = modeAfterSignOut(supabaseConfigStatus === "configured");
@@ -1946,10 +2103,12 @@ function App() {
             setSelectedTransaction(null);
             setEditingTransaction(source);
           }}
-          onDelete={(id) => {
-            if (deleteTransaction(id)) {
+          onDelete={async (id) => {
+            const deleted = await deleteTransaction(id);
+            if (deleted) {
               setSelectedTransaction(null);
             }
+            return deleted;
           }}
           onStopFutureOccurrences={stopFutureOccurrences}
         />
@@ -2207,12 +2366,32 @@ function DashboardView({
   onOpenBudget: () => void;
   onOpenCategory: (category: string) => void;
   onOpenSettlementHistory: () => void;
-  onSettle: (settlement: ReturnType<typeof settlementSuggestions>[number]) => void;
+  onSettle: (settlement: ReturnType<typeof settlementSuggestions>[number]) => Promise<boolean>;
   onOpenTransaction: (transaction: BudgetTransaction) => void;
   canSettle: boolean;
   mutationReadOnlyMessage: string;
 }) {
   const [expandedSettlementId, setExpandedSettlementId] = useState<string | null>(null);
+  const [settlingId, setSettlingId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  async function handleSettle(settlement: ReturnType<typeof settlementSuggestions>[number]) {
+    if (settlingId !== null) return;
+    setSettlingId(settlement.id);
+    try {
+      await onSettle(settlement);
+    } finally {
+      if (mountedRef.current) {
+        setSettlingId(null);
+      }
+    }
+  }
   const budgetLimit = monthlyBudget(settings, selectedMonth);
   const spentRatio = budgetLimit > 0 ? Math.min(1, Math.max(0, totals.totalExpenses / budgetLimit)) : 0;
   const savingsRate = totals.totalIncome > 0
@@ -2361,12 +2540,12 @@ function DashboardView({
                 <button
                   className="ghost-button small settlement-action"
                   type="button"
-                  onClick={() => onSettle(settlement)}
+                  onClick={() => void handleSettle(settlement)}
                   aria-label={`Settle ${firstName(settlement.from.displayName)} paying ${firstName(settlement.to.displayName)}`}
-                  disabled={!canSettle}
+                  disabled={!canSettle || settlingId !== null}
                   title={!canSettle ? mutationReadOnlyMessage : undefined}
                 >
-                  Settle
+                  {settlingId === settlement.id ? "Saving…" : "Settle"}
                 </button>
               </div>
                 {expandedSettlementId === settlement.id && (
@@ -2630,7 +2809,7 @@ function TransactionsView({
   selectedMonth: string;
   search: string;
   onSearch: (search: string) => void;
-  onDelete: (id: string) => void;
+  onDelete: (id: string) => Promise<boolean>;
   onOpenTransaction: (transaction: BudgetTransaction) => void;
   onAddTransaction: () => void;
   financialReadOnly: boolean;
@@ -2639,6 +2818,26 @@ function TransactionsView({
   canDelete: (transaction: BudgetTransaction) => boolean;
 }) {
   const [upcomingMonth, setUpcomingMonth] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  async function handleDelete(id: string) {
+    if (deletingId !== null) return;
+    setDeletingId(id);
+    try {
+      await onDelete(id);
+    } finally {
+      if (mountedRef.current) {
+        setDeletingId(null);
+      }
+    }
+  }
   const futureMonth = selectedMonth > today.slice(0, 7);
   const showUpcoming = futureMonth || (upcomingMonth === selectedMonth && upcoming.length > 0);
   const transactions = showUpcoming ? upcoming : recent;
@@ -2800,11 +2999,11 @@ function TransactionsView({
                       className="icon-button subtle"
                       onClick={(event) => {
                         event.stopPropagation();
-                        onDelete(transaction.id);
+                        void handleDelete(transaction.id);
                       }}
                       aria-label={`Delete ${transaction.title}${transaction.recurrenceRule?.startsWith("monthly") ? " recurring series" : ""}`}
                       type="button"
-                      disabled={financialReadOnly || !canDelete(transaction)}
+                      disabled={financialReadOnly || !canDelete(transaction) || deletingId !== null}
                       title={
                         financialReadOnly || !canDelete(transaction)
                           ? mutationReadOnlyMessage
@@ -3118,8 +3317,8 @@ function SettingsView({
   pendingInvites: BudgetInvite[];
   onSettingsChange: (settings: BudgetSettings) => void;
   onUpdateProfileName: (name: string) => string | undefined;
-  onSaveCategory: (input: CategorySaveInput) => string | undefined;
-  onRemoveCategory: (categoryId: string) => string | undefined;
+  onSaveCategory: (input: CategorySaveInput) => Promise<string | undefined>;
+  onRemoveCategory: (categoryId: string) => Promise<string | undefined>;
   onUnhideCategory: (categoryId: string) => void;
   onAddMember: (name: string, email: string) => boolean;
   onImportTextChange: (value: string) => void;
@@ -3143,6 +3342,16 @@ function SettingsView({
   const [categoryEmojiInput, setCategoryEmojiInput] = useState("");
   const [editingCategoryId, setEditingCategoryId] = useState<string | undefined>();
   const [categoryMessage, setCategoryMessage] = useState("");
+  const [isSavingCategory, setIsSavingCategory] = useState(false);
+  const categorySavingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const visibleCategories = visibleExpenseCategories(settings, transactions);
   const hiddenIds = hiddenExpenseCategoryIds(settings);
@@ -3173,22 +3382,38 @@ function SettingsView({
     setCategoryMessage("");
   }
 
-  function handleSaveCategory(event: FormEvent<HTMLFormElement>) {
+  async function handleSaveCategory(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const error = onSaveCategory({
-      oldCategoryId: editingCategoryId,
-      displayName: categoryNameInput,
-      emoji: categoryEmojiInput
-    });
-    if (error) {
-      setCategoryMessage(error);
-      return;
+    if (categorySavingRef.current) return;
+    categorySavingRef.current = true;
+    setIsSavingCategory(true);
+    try {
+      const error = await onSaveCategory({
+        oldCategoryId: editingCategoryId,
+        displayName: categoryNameInput,
+        emoji: categoryEmojiInput
+      });
+      if (!mountedRef.current) return;
+      if (error) {
+        setCategoryMessage(error);
+        return;
+      }
+      setCategoryMessage(editingCategoryId ? "Category updated." : "Category added.");
+      resetCategoryForm();
+    } catch (caught) {
+      if (mountedRef.current) {
+        setCategoryMessage(caught instanceof Error ? caught.message : "Could not save category.");
+      }
+    } finally {
+      categorySavingRef.current = false;
+      if (mountedRef.current) {
+        setIsSavingCategory(false);
+      }
     }
-    setCategoryMessage(editingCategoryId ? "Category updated." : "Category added.");
-    resetCategoryForm();
   }
 
-  function handleRemoveCategory(categoryId: string) {
+  async function handleRemoveCategory(categoryId: string) {
+    if (categorySavingRef.current) return;
     const category = visibleCategories.find((candidate) => candidate.id === categoryId);
     if (!category || categoryId === "other") {
       return;
@@ -3197,8 +3422,23 @@ function SettingsView({
     if (!window.confirm(`${builtIn ? "Hide" : "Remove"} ${category.name}? Existing transactions will move to Other.`)) {
       return;
     }
-    const error = onRemoveCategory(categoryId);
-    setCategoryMessage(error ?? `${category.name} ${builtIn ? "hidden" : "removed"}.`);
+    categorySavingRef.current = true;
+    setIsSavingCategory(true);
+    try {
+      const error = await onRemoveCategory(categoryId);
+      if (mountedRef.current) {
+        setCategoryMessage(error ?? `${category.name} ${builtIn ? "hidden" : "removed"}.`);
+      }
+    } catch (caught) {
+      if (mountedRef.current) {
+        setCategoryMessage(caught instanceof Error ? caught.message : "Could not update category.");
+      }
+    } finally {
+      categorySavingRef.current = false;
+      if (mountedRef.current) {
+        setIsSavingCategory(false);
+      }
+    }
   }
 
   function handleUnhideCategory(categoryId: string) {
@@ -3412,15 +3652,15 @@ function SettingsView({
                       <span>{isBuiltIn ? "Built-in" : "Custom"}</span>
                     </div>
                     <div className="category-management-actions">
-                      <button className="ghost-button small" type="button" onClick={() => editCategory(category)}>
+                      <button className="ghost-button small" type="button" disabled={isSavingCategory} onClick={() => editCategory(category)}>
                         Edit
                       </button>
                       <button
                         className="ghost-button small"
                         type="button"
-                        disabled={isProtected}
+                        disabled={isProtected || isSavingCategory}
                         title={isProtected ? "Other is protected" : undefined}
-                        onClick={() => handleRemoveCategory(category.id)}
+                        onClick={() => void handleRemoveCategory(category.id)}
                       >
                         {isBuiltIn ? "Hide" : "Remove"}
                       </button>
@@ -3467,9 +3707,9 @@ function SettingsView({
                 aria-label="Optional category emoji"
                 maxLength={12}
               />
-              <button className="secondary-action" type="submit" disabled={!categoryNameInput.trim()}>
+              <button className="secondary-action" type="submit" disabled={isSavingCategory || !categoryNameInput.trim()}>
                 <Plus size={17} aria-hidden="true" />
-                {editingCategoryId ? "Save category" : "Add category"}
+                {isSavingCategory ? "Saving…" : editingCategoryId ? "Save category" : "Add category"}
               </button>
               {editingCategoryId && (
                 <button className="ghost-button" type="button" onClick={resetCategoryForm}>
@@ -3742,7 +3982,7 @@ function TransactionDialog({
   transactions: BudgetTransaction[];
   defaultMemberId?: string;
   onClose: () => void;
-  onSubmit: (form: TransactionFormState) => string | void;
+  onSubmit: (form: TransactionFormState) => Promise<string | undefined> | string | void;
 }) {
   const resolvedDefaultMemberId = defaultMemberId ?? transaction?.createdByMemberId ?? members[0]?.id ?? "";
   const recurrence = parseMonthlyRecurrence(transaction?.recurrenceRule);
@@ -3772,10 +4012,20 @@ function TransactionDialog({
   const userInteractedRef = useRef(false);
   const [formError, setFormError] = useState("");
   const [splitTouched, setSplitTouched] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
   const dialogRef = useRef<HTMLFormElement | null>(null);
   const amountRef = useRef<HTMLInputElement | null>(null);
   const titleRef = useRef<HTMLInputElement | null>(null);
   const memberChoiceChangedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const categories = form.type === "income" ? incomeCategories : expenseCategoryOptions;
   const formAmountMinorUnits = amountMinorUnits(form.amount, effectiveCurrencyCode);
@@ -3832,7 +4082,10 @@ function TransactionDialog({
   }, [form]);
 
   useEffect(() => {
-    const focusId = window.requestAnimationFrame(() => amountRef.current?.focus());
+    const focusId = window.requestAnimationFrame(() => {
+      // A user who already focused another field should keep that focus.
+      if (!dialogRef.current?.contains(document.activeElement)) amountRef.current?.focus();
+    });
     return () => window.cancelAnimationFrame(focusId);
   }, []);
 
@@ -3883,6 +4136,9 @@ function TransactionDialog({
   }, [form, onClose]);
 
   function requestClose() {
+    if (submittingRef.current) {
+      return;
+    }
     if (draftHasChanges(initialForm.current, form) && !window.confirm("Discard transaction? Your unsaved changes will be lost.")) {
       return;
     }
@@ -3904,8 +4160,11 @@ function TransactionDialog({
     });
   }
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submittingRef.current) {
+      return;
+    }
     setSplitTouched(true);
     const amount = normalizeAmount(Number(form.amount));
     if (!form.title.trim()) {
@@ -3938,8 +4197,23 @@ function TransactionDialog({
       return;
     }
 
-    const error = onSubmit(form);
-    setFormError(error || "");
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    try {
+      const error = await onSubmit(form);
+      if (mountedRef.current) {
+        setFormError(error || "");
+      }
+    } catch (caught) {
+      if (mountedRef.current) {
+        setFormError(caught instanceof Error ? caught.message : "Could not save this transaction.");
+      }
+    } finally {
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setIsSubmitting(false);
+      }
+    }
   }
 
   return (
@@ -3949,8 +4223,9 @@ function TransactionDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="transaction-dialog-title"
+        aria-busy={isSubmitting}
         onMouseDown={(event) => event.stopPropagation()}
-        onSubmit={handleSubmit}
+        onSubmit={(event) => void handleSubmit(event)}
         noValidate
         ref={dialogRef}
       >
@@ -4205,12 +4480,12 @@ function TransactionDialog({
         )}
 
         <div className="dialog-actions">
-          <button className="ghost-button" onClick={requestClose} type="button">
+          <button className="ghost-button" onClick={requestClose} disabled={isSubmitting} type="button">
             Cancel
           </button>
-          <button className="primary-action full" type="submit" disabled={showSplitValidation && !!splitValidationMessage}>
+          <button className="primary-action full" type="submit" disabled={isSubmitting || (showSplitValidation && !!splitValidationMessage)}>
             {transaction ? <CheckCircle2 size={18} aria-hidden="true" /> : <Plus size={18} aria-hidden="true" />}
-            {transaction ? "Save changes" : "Add transaction"}
+            {isSubmitting ? "Saving…" : transaction ? "Save changes" : "Add transaction"}
           </button>
         </div>
       </form>
@@ -4336,10 +4611,30 @@ function SettlementHistoryDialog({
   members: BudgetMember[];
   canDelete: (settlement: Settlement) => boolean;
   onClose: () => void;
-  onDelete: (id: string) => boolean;
+  onDelete: (id: string) => Promise<boolean>;
 }) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  async function handleDelete(id: string) {
+    if (deletingId !== null) return;
+    setDeletingId(id);
+    try {
+      await onDelete(id);
+    } finally {
+      if (mountedRef.current) {
+        setDeletingId(null);
+      }
+    }
+  }
   const memberById = new Map(members.map((member) => [member.id, member]));
   const sortedSettlements = [...settlements].sort((left, right) => new Date(right.date).getTime() - new Date(left.date).getTime());
 
@@ -4426,12 +4721,12 @@ function SettlementHistoryDialog({
                   <button
                     className="danger-action settlement-delete-action"
                     type="button"
-                    onClick={() => onDelete(settlement.id)}
-                    disabled={!deletable}
+                    onClick={() => void handleDelete(settlement.id)}
+                    disabled={!deletable || deletingId !== null}
                     title={deletable ? "Delete settlement" : "This settlement is read-only"}
                   >
                     <Trash2 size={16} aria-hidden="true" />
-                    Delete
+                    {deletingId === settlement.id ? "Deleting…" : "Delete"}
                   </button>
                 </article>
               );
@@ -4468,11 +4763,34 @@ function TransactionDetailDialog({
   mutationReadOnlyMessage: string;
   onClose: () => void;
   onEdit: () => void;
-  onDelete: (id: string) => void;
-  onStopFutureOccurrences: (id: string, occurrenceDate: string) => void;
+  onDelete: (id: string) => Promise<boolean>;
+  onStopFutureOccurrences: (id: string, occurrenceDate: string) => Promise<boolean>;
 }) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
+  const [isBusy, setIsBusy] = useState(false);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  async function runDetailAction(action: () => Promise<boolean>) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setIsBusy(true);
+    try {
+      await action();
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setIsBusy(false);
+      }
+    }
+  }
   const currencyCode = transaction.currencyCode ?? settings.currencyCode;
   const memberById = new Map(members.map((member) => [member.id, member]));
   const payer = memberById.get(transaction.createdByMemberId)?.displayName ?? "Member unavailable";
@@ -4588,32 +4906,32 @@ function TransactionDetailDialog({
 
         {!canEdit && <p className="form-note" role="status">{mutationReadOnlyMessage}</p>}
         <div className="dialog-actions transaction-detail-actions">
-          <button className="ghost-button" onClick={onClose} type="button">Close</button>
+          <button className="ghost-button" onClick={onClose} disabled={isBusy} type="button">Close</button>
           {isOccurrence && isRecurring && (
             <button
               className="ghost-button"
-              onClick={() => onStopFutureOccurrences(transaction.id, transaction.date)}
-              disabled={!canEdit}
+              onClick={() => void runDetailAction(() => onStopFutureOccurrences(transaction.id, transaction.date))}
+              disabled={!canEdit || isBusy}
               title={!canEdit ? mutationReadOnlyMessage : "Stop future occurrences"}
               type="button"
             >
-              Stop future occurrences
+              {isBusy ? "Saving…" : "Stop future occurrences"}
             </button>
           )}
           <button
             className="danger-action"
-            onClick={() => onDelete(transaction.id)}
-            disabled={!canDelete}
+            onClick={() => void runDetailAction(() => onDelete(transaction.id))}
+            disabled={!canDelete || isBusy}
             title={!canDelete ? mutationReadOnlyMessage : isRecurring ? "Delete recurring series" : "Delete transaction"}
             type="button"
           >
             <Trash2 size={17} aria-hidden="true" />
-            {isRecurring ? "Delete recurring series" : "Delete"}
+            {isBusy ? "Working…" : isRecurring ? "Delete recurring series" : "Delete"}
           </button>
           <button
             className="primary-action"
             onClick={onEdit}
-            disabled={!canEdit}
+            disabled={!canEdit || isBusy}
             title={!canEdit ? mutationReadOnlyMessage : "Edit transaction"}
             type="button"
           >

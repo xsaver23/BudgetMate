@@ -15,6 +15,10 @@ Open the Vite URL, usually:
 http://localhost:5173/
 ```
 
+## Verify web changes
+
+Run `npm ci`, `npm test`, `npm run build` and `npm run test:browser` from this directory using Node 24 and installed Google Chrome. The browser check uses a disposable profile, synthetic records and no cloud connection. It verifies migration, concurrent saves from two tabs, reopening and write failure. GitHub Actions runs these checks on pull requests and pushes to main.
+
 ## Build
 
 ```bash
@@ -90,6 +94,8 @@ exact RPC request (including its generated mutation UUID) in a user-scoped
 local outbox. It replays requests serially after reload, reconnect, or sign-in
 and removes an entry only after a normal or idempotent replay receipt. The
 outbox contains no authentication material.
+
+Cloud writes require Web Locks and IndexedDB on a secure origin. One transaction serializes each queue update. Network requests run outside the transaction. The first read imports existing array and version 2 journals, including conflicts and retired request IDs. After commit, the old local storage key holds a notification marker so older builds cannot silently replace the queue. Refresh older tabs before editing. If storage is unavailable, keep the existing browser data and retry. Desktop-local ledgers still use local storage.
 
 The default build is intentionally read-only for cloud transactions and
 settlements. It stays that way unless all three Cloudflare/Vite build variables

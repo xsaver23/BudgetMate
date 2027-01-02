@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AppState } from "./domain/types";
 import type { GateCConflict, GateCConflictResolution } from "./data/gateCFinancialOutbox";
 import { formatMoney } from "./domain/currency";
@@ -7,14 +7,26 @@ type Props = {
   state: AppState;
   conflicts: GateCConflict[];
   disabled: boolean;
-  onResolve: (conflict: GateCConflict, decision: GateCConflictResolution) => void;
+  onResolve: (conflict: GateCConflict, decision: GateCConflictResolution) => Promise<void> | void;
 };
 
 export function ConflictReview({ state, conflicts, disabled, onResolve }: Props) {
   const [error, setError] = useState("");
+  const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const resolvingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   if (!conflicts.length) return null;
+  const actionsDisabled = disabled || resolvingId !== null;
   return (
-    <section className="rollout-notice conflict-list" aria-label="Sync conflicts">
+    <section className="rollout-notice conflict-list" aria-label="Sync conflicts" aria-busy={resolvingId !== null}>
       <strong>{conflicts.length === 1 ? "One change needs review" : `${conflicts.length} changes need review`}</strong>
       <p>Other records can still sync. Review these changes before replacing either copy.</p>
       {conflicts.map(conflict => {
@@ -34,28 +46,43 @@ export function ConflictReview({ state, conflicts, disabled, onResolve }: Props)
         const cloudTitle = remote && ("title" in remote ? remote.title :
           `${member(remote.fromMemberId)} → ${member(remote.toMemberId)}`);
         const deleting = action === "delete";
-        function decide(reapply: boolean) {
+        const isResolvingThis = resolvingId === id;
+        async function decide(reapply: boolean) {
+          if (disabled || resolvingRef.current || (reapply && (!version || !budget))) return;
           setError("");
-          if (disabled || (reapply && (!version || !budget))) return;
           const warning = reapply
             ? deleting ? "Delete the reviewed cloud record?" : "Replace the reviewed cloud record with your saved change?"
             : "Discard this local change and keep the cloud state? Later changes remain available for review.";
           if (!window.confirm(warning)) return;
-          try {
-            if (!reapply) return onResolve(conflict, { action: "accept-remote" });
-            if (!version) return;
-            onResolve(conflict, {
-              action: "replace",
-              mutation: {
-                ...mutation, queuedAt: new Date().toISOString(),
-                parameters: {
-                  ...mutation.parameters, p_operation: deleting ? "delete" : "update",
-                  p_expected_row_version: version, p_client_mutation_id: crypto.randomUUID()
+          const decision: GateCConflictResolution = !reapply
+            ? { action: "accept-remote" }
+            : {
+                action: "replace",
+                mutation: {
+                  ...mutation, queuedAt: new Date().toISOString(),
+                  parameters: {
+                    ...mutation.parameters, p_operation: deleting ? "delete" : "update",
+                    p_expected_row_version: version as number, p_client_mutation_id: crypto.randomUUID()
+                  }
                 }
-              }
-            });
-          } catch {
-            setError("Unable to record this decision. Refresh and check the latest values before trying again.");
+              };
+          resolvingRef.current = true;
+          setResolvingId(id);
+          try {
+            await onResolve(conflict, decision);
+          } catch (caught) {
+            if (mountedRef.current) {
+              setError(
+                caught instanceof Error && caught.message
+                  ? caught.message
+                  : "Unable to record this decision. Refresh and check the latest values before trying again."
+              );
+            }
+          } finally {
+            resolvingRef.current = false;
+            if (mountedRef.current) {
+              setResolvingId(null);
+            }
           }
         }
         return (
@@ -74,10 +101,12 @@ export function ConflictReview({ state, conflicts, disabled, onResolve }: Props)
               <pre>{JSON.stringify({ local: mutation.parameters, cloud: remote ?? null }, null, 2)}</pre>
             </details>
             <div className="conflict-actions">
-              <button className="ghost-button" disabled={disabled} onClick={() => decide(false)}>Keep cloud version</button>
+              <button className="ghost-button" type="button" disabled={actionsDisabled} onClick={() => void decide(false)}>
+                {isResolvingThis ? "Saving…" : "Keep cloud version"}
+              </button>
               {!!version && !!budget && conflict.reason !== "permission-denied" && conflict.reason !== "member-unavailable" && (
-                <button className="ghost-button" disabled={disabled} onClick={() => decide(true)}>
-                  {deleting ? "Delete cloud record" : "Apply my change"}
+                <button className="ghost-button" type="button" disabled={actionsDisabled} onClick={() => void decide(true)}>
+                  {isResolvingThis ? "Saving…" : deleting ? "Delete cloud record" : "Apply my change"}
                 </button>
               )}
             </div>

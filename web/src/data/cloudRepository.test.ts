@@ -640,7 +640,7 @@ describe("budget-scoped identity resolution, settlement endpoints, isolation, an
     expect(selectCloudBudgetId(localAliceAuth, [localAliceAuth, localBudgetId])).toBe(localBudgetId);
   });
 
-  it("preserves Gate C outbox construction, pending lookup, and cloud budget selection behavior", () => {
+  it("preserves Gate C outbox construction, pending lookup, and cloud budget selection behavior", async () => {
     vi.stubGlobal("window", { localStorage: new MemoryStorage() });
 
     expect(selectCloudBudgetId(aliceAuthId.toUpperCase(), [aliceAuthId, budgetA, budgetB], budgetB.toUpperCase(), budgetA)).toBe(budgetB);
@@ -691,6 +691,6 @@ describe("budget-scoped identity resolution, settlement endpoints, isolation, an
     expect(txMutation.parameters.p_operation).toBe("insert");
     expect(settlementMutation.rpcName).toBe("mutate_budget_settlement");
     expect(settlementMutation.parameters.p_operation).toBe("update");
-    expect(pendingGateCFinancialMutations(aliceAuthId)).toEqual([]);
+    expect(await pendingGateCFinancialMutations(aliceAuthId)).toEqual([]);
   });
 });

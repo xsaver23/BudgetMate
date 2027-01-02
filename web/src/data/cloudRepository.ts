@@ -257,7 +257,7 @@ async function flushGateCFinancialOutbox(userId: string) {
 }
 
 async function enqueueAndFlushGateCFinancialMutation(mutation: QueuedGateCFinancialMutation) {
-  queueGateCFinancialMutation(mutation);
+  await queueGateCFinancialMutation(mutation);
   const results = await flushGateCFinancialOutbox(mutation.userId);
   const result = results.slice().reverse().find((candidate) => candidate.record_id === mutation.parameters.p_record_id);
   if (!result) {
@@ -267,7 +267,7 @@ async function enqueueAndFlushGateCFinancialMutation(mutation: QueuedGateCFinanc
 }
 
 /** Persists the exact request before any caller starts network activity. */
-export function queueGateCFinancialMutation(mutation: QueuedGateCFinancialMutation) {
+export async function queueGateCFinancialMutation(mutation: QueuedGateCFinancialMutation) {
   requireGateCFinancialWrites();
   return gateCFinancialOutbox.enqueue(mutation);
 }
